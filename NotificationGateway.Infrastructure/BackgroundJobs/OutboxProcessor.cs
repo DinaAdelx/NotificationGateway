@@ -63,14 +63,21 @@ public class OutboxProcessor(
                 else if (pref is not null && pref.QuietHoursEnabled && pref.QuietHoursStart.HasValue && pref.QuietHoursEnd.HasValue
                          && notification.Priority != NotificationPriority.Critical)
                 {
-                    var nowUtc = TimeOnly.FromDateTime(DateTime.UtcNow);
-                    if (IsInQuietHours(nowUtc, pref.QuietHoursStart.Value, pref.QuietHoursEnd.Value))
+                    var tz = ResolveTimeZone(pref.QuietHoursTimezone);
+                    var localNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, tz);
+                    var localTime = TimeOnly.FromDateTime(localNow);
+
+                    if (IsInQuietHours(localTime, pref.QuietHoursStart.Value, pref.QuietHoursEnd.Value))
                     {
-                        var endToday = DateTime.UtcNow.Date.Add(pref.QuietHoursEnd.Value.ToTimeSpan());
-                        if (endToday <= DateTime.UtcNow) endToday = endToday.AddDays(1);
-                        dispatchDelay = endToday - DateTime.UtcNow;
+                        var localEnd = localNow.Date.Add(pref.QuietHoursEnd.Value.ToTimeSpan());
+                        if (localEnd <= localNow) localEnd = localEnd.AddDays(1);
+                        var utcEnd = TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(localEnd, DateTimeKind.Unspecified), tz);
+                        dispatchDelay = utcEnd - DateTime.UtcNow;
                     }
                 }
+
+                // Deduplicate against already-created deliveries for this notification (idempotent outbox recovery)
+                var existingDeliveries = await deliveryRepo.GetByNotificationAsync(entry.TenantId, entry.NotificationId, ct);
 
                 foreach (var channel in payload.Channels)
                 {
@@ -94,6 +101,12 @@ public class OutboxProcessor(
                     };
 
                     if (string.IsNullOrWhiteSpace(recipientAddress)) continue;
+
+                    if (existingDeliveries.Any(d => d.Channel == channel && d.RecipientAddress == recipientAddress))
+                    {
+                        logger.LogInformation("Skipping duplicate delivery for Notification {NotifId}, Channel {Channel}", entry.NotificationId, channel);
+                        continue;
+                    }
 
                     var delivery = Domain.Entities.NotificationDelivery.Create(
                         entry.TenantId, entry.NotificationId, channel,
@@ -128,6 +141,13 @@ public class OutboxProcessor(
                 await uow.SaveChangesAsync(ct);
             }
         }
+    }
+
+    private static TimeZoneInfo ResolveTimeZone(string? tzId)
+    {
+        if (string.IsNullOrWhiteSpace(tzId)) return TimeZoneInfo.Utc;
+        try { return TimeZoneInfo.FindSystemTimeZoneById(tzId); }
+        catch { return TimeZoneInfo.Utc; }
     }
 
     private static bool IsInQuietHours(TimeOnly now, TimeOnly start, TimeOnly end)

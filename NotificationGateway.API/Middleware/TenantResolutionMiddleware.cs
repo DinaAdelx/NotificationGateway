@@ -24,26 +24,32 @@ public class TenantResolutionMiddleware(RequestDelegate next)
         var hasAppHeader = context.Request.Headers.TryGetValue("X-Application-Id", out var appVal)
                            && Guid.TryParse(appVal, out headerAppId);
 
-        // 1. JWT Bearer Authentication (strictly enforces claim-based tenant isolation)
+        // 1. JWT Bearer Authentication (strictly enforces claim-based tenant isolation — fail-closed)
         if (context.User.Identity?.IsAuthenticated == true)
         {
             var tenantClaim = context.User.FindFirst("tenant_id")?.Value;
             var appClaim = context.User.FindFirst("app_id")?.Value;
 
-            if (Guid.TryParse(tenantClaim, out var claimTenantId))
-                notifContext.TenantId = claimTenantId;
-            if (Guid.TryParse(appClaim, out var claimAppId))
-                notifContext.ApplicationId = claimAppId;
+            if (!Guid.TryParse(tenantClaim, out var claimTenantId) || claimTenantId == Guid.Empty ||
+                !Guid.TryParse(appClaim, out var claimAppId) || claimAppId == Guid.Empty)
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                await context.Response.WriteAsJsonAsync(new { message = "JWT token is missing valid tenant_id or app_id claims." });
+                return;
+            }
+
+            notifContext.TenantId = claimTenantId;
+            notifContext.ApplicationId = claimAppId;
 
             // Prevent cross-tenant header spoofing
-            if (hasTenantHeader && notifContext.TenantId != Guid.Empty && headerTenantId != notifContext.TenantId)
+            if (hasTenantHeader && headerTenantId != notifContext.TenantId)
             {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 await context.Response.WriteAsJsonAsync(new { message = "Cross-tenant header mismatch is forbidden." });
                 return;
             }
 
-            if (hasAppHeader && notifContext.ApplicationId != Guid.Empty && headerAppId != notifContext.ApplicationId)
+            if (hasAppHeader && headerAppId != notifContext.ApplicationId)
             {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 await context.Response.WriteAsJsonAsync(new { message = "Cross-application header mismatch is forbidden." });

@@ -35,6 +35,9 @@ public class NotificationTypeRepository(NotificationGatewayDbContext db) : INoti
     public Task<NotificationTypeDefinition?> GetByIdAsync(Guid tenantId, Guid id, CancellationToken ct) =>
         db.NotificationTypeDefinitions.FirstOrDefaultAsync(t => t.TenantId == tenantId && t.Id == id, ct);
 
+    public Task<NotificationTypeDefinition?> GetByIdAsync(Guid tenantId, Guid applicationId, Guid id, CancellationToken ct) =>
+        db.NotificationTypeDefinitions.FirstOrDefaultAsync(t => t.TenantId == tenantId && t.ApplicationId == applicationId && t.Id == id, ct);
+
     public Task<NotificationTypeDefinition?> GetByCodeAsync(Guid tenantId, Guid applicationId, string code, CancellationToken ct) =>
         db.NotificationTypeDefinitions.FirstOrDefaultAsync(t => t.TenantId == tenantId && t.ApplicationId == applicationId && t.Code == code.ToUpperInvariant(), ct);
 
@@ -56,6 +59,12 @@ public class NotificationTypeRepository(NotificationGatewayDbContext db) : INoti
         if (entity is not null) db.NotificationTypeDefinitions.Remove(entity);
     }
 
+    public async Task DeleteAsync(Guid tenantId, Guid applicationId, Guid id, CancellationToken ct)
+    {
+        var entity = await GetByIdAsync(tenantId, applicationId, id, ct);
+        if (entity is not null) db.NotificationTypeDefinitions.Remove(entity);
+    }
+
     public Task<bool> ExistsAsync(Guid tenantId, Guid applicationId, string code, CancellationToken ct) =>
         db.NotificationTypeDefinitions.AnyAsync(t => t.TenantId == tenantId && t.ApplicationId == applicationId && t.Code == code.ToUpperInvariant(), ct);
 }
@@ -64,6 +73,9 @@ public class TemplateRepository(NotificationGatewayDbContext db) : ITemplateRepo
 {
     public Task<NotificationTemplate?> GetByIdAsync(Guid tenantId, Guid id, CancellationToken ct) =>
         db.NotificationTemplates.FirstOrDefaultAsync(t => t.TenantId == tenantId && t.Id == id, ct);
+
+    public Task<NotificationTemplate?> GetByIdAsync(Guid tenantId, Guid applicationId, Guid id, CancellationToken ct) =>
+        db.NotificationTemplates.FirstOrDefaultAsync(t => t.TenantId == tenantId && t.ApplicationId == applicationId && t.Id == id, ct);
 
     public Task<NotificationTemplate?> GetActiveAsync(Guid tenantId, Guid applicationId, Guid notificationTypeId, Domain.Enums.NotificationChannel channel, string language, CancellationToken ct) =>
         db.NotificationTemplates.Where(t =>
@@ -144,6 +156,9 @@ public class ProviderConfigurationRepository(NotificationGatewayDbContext db) : 
     public Task<TenantProviderConfiguration?> GetByIdAsync(Guid tenantId, Guid id, CancellationToken ct) =>
         db.TenantProviderConfigurations.FirstOrDefaultAsync(c => c.TenantId == tenantId && c.Id == id, ct);
 
+    public Task<TenantProviderConfiguration?> GetByIdAsync(Guid tenantId, Guid applicationId, Guid id, CancellationToken ct) =>
+        db.TenantProviderConfigurations.FirstOrDefaultAsync(c => c.TenantId == tenantId && c.ApplicationId == applicationId && c.Id == id, ct);
+
     public async Task<IReadOnlyList<TenantProviderConfiguration>> GetEnabledByChannelAsync(Guid tenantId, Guid applicationId, Domain.Enums.NotificationChannel channel, CancellationToken ct) =>
         await db.TenantProviderConfigurations
             .Where(c => c.TenantId == tenantId && c.ApplicationId == applicationId && c.Channel == channel && c.IsEnabled)
@@ -162,6 +177,12 @@ public class ProviderConfigurationRepository(NotificationGatewayDbContext db) : 
     public async Task DeleteAsync(Guid tenantId, Guid id, CancellationToken ct)
     {
         var entity = await GetByIdAsync(tenantId, id, ct);
+        if (entity is not null) db.TenantProviderConfigurations.Remove(entity);
+    }
+
+    public async Task DeleteAsync(Guid tenantId, Guid applicationId, Guid id, CancellationToken ct)
+    {
+        var entity = await GetByIdAsync(tenantId, applicationId, id, ct);
         if (entity is not null) db.TenantProviderConfigurations.Remove(entity);
     }
 }

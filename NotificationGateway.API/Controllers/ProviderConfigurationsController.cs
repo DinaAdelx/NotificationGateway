@@ -88,7 +88,7 @@ public class ProviderConfigurationsController(
     [HttpGet("{id:guid}")]
     public async Task<IActionResult> GetById(Guid id, CancellationToken ct)
     {
-        var config = await repo.GetByIdAsync(context.TenantId, id, ct);
+        var config = await repo.GetByIdAsync(context.TenantId, context.ApplicationId, id, ct);
         if (config is null) return NotFound();
         return Ok(config);
     }
@@ -184,7 +184,7 @@ public class ProviderConfigurationsController(
     [Authorize(Roles = "Admin")]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
     {
-        await repo.DeleteAsync(context.TenantId, id, ct);
+        await repo.DeleteAsync(context.TenantId, context.ApplicationId, id, ct);
         await uow.SaveChangesAsync(ct);
         return NoContent();
     }

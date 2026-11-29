@@ -109,6 +109,10 @@ public class NotificationsController(
     [HttpGet("{id:guid}/deliveries")]
     public async Task<IActionResult> GetDeliveries(Guid id, CancellationToken ct)
     {
+        // Enforce application-level isolation: verify parent notification belongs to this ApplicationId
+        var parent = await mediator.Send(new GetNotificationQuery(context.TenantId, context.ApplicationId, id), ct);
+        if (parent is null) return NotFound();
+
         var deliveries = await deliveryRepo.GetByNotificationAsync(context.TenantId, id, ct);
         var dtos = deliveries.Select(d => new DeliveryDto(
             d.Id,

@@ -1,3 +1,5 @@
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
 using NotificationGateway.Application.Abstractions;
 using NotificationGateway.Domain.Entities;
@@ -5,18 +7,31 @@ using NotificationGateway.Domain.Enums;
 
 namespace NotificationGateway.Infrastructure.Providers.SignalR;
 
+[Authorize]
 public class NotificationHub : Hub
 {
-    public async Task JoinTenantGroup(string tenantId, string userId)
+    public override async Task OnConnectedAsync()
     {
-        await Groups.AddToGroupAsync(Context.ConnectionId, $"{tenantId}:{userId}");
-        if (!string.IsNullOrWhiteSpace(userId))
-            await Groups.AddToGroupAsync(Context.ConnectionId, userId);
+        // Derive tenant and user identity strictly from validated JWT claims
+        var tenantId = Context.User?.FindFirst("tenant_id")?.Value;
+        var userId = Context.User?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+
+        if (!string.IsNullOrWhiteSpace(tenantId) && !string.IsNullOrWhiteSpace(userId))
+        {
+            await Groups.AddToGroupAsync(Context.ConnectionId, $"{tenantId}:{userId}");
+        }
+
+        await base.OnConnectedAsync();
     }
 
     public async Task AcknowledgeNotification(string notificationId)
     {
-        await Clients.Others.SendAsync("OnNotificationAcknowledged", notificationId);
+        var tenantId = Context.User?.FindFirst("tenant_id")?.Value;
+        var userId = Context.User?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        if (!string.IsNullOrWhiteSpace(tenantId) && !string.IsNullOrWhiteSpace(userId))
+        {
+            await Clients.Group($"{tenantId}:{userId}").SendAsync("OnNotificationAcknowledged", notificationId);
+        }
     }
 }
 
@@ -51,17 +66,10 @@ public class SignalRNotificationProvider(IHubContext<NotificationHub> hubContext
                 metadata = notification.MetadataJson
             };
 
-            // 1. Broadcast to tenant:user group
+            // Deliver ONLY to the tenant-scoped user group (never global Clients.All)
             var group = $"{notification.TenantId}:{notification.RecipientAddress}";
             await hubContext.Clients.Group(group).SendAsync("OnNotificationReceived", eventPayload, cancellationToken);
             await hubContext.Clients.Group(group).SendAsync("ReceiveNotification", eventPayload, cancellationToken);
-
-            // 2. Also broadcast to direct userId group
-            await hubContext.Clients.Group(notification.RecipientAddress).SendAsync("OnNotificationReceived", eventPayload, cancellationToken);
-
-            // 3. Broadcast to all connected clients for testing dashboard
-            await hubContext.Clients.All.SendAsync("OnNotificationReceived", eventPayload, cancellationToken);
-            await hubContext.Clients.All.SendAsync("ReceiveNotification", eventPayload, cancellationToken);
 
             return new ProviderSendResult(
                 true,

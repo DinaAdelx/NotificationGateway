@@ -39,7 +39,7 @@ public class NotificationTypesController(
     [HttpGet("{id:guid}")]
     public async Task<IActionResult> GetById(Guid id, CancellationToken ct)
     {
-        var type = await repo.GetByIdAsync(context.TenantId, id, ct);
+        var type = await repo.GetByIdAsync(context.TenantId, context.ApplicationId, id, ct);
         if (type is null) return NotFound();
         return Ok(type);
     }
@@ -65,7 +65,7 @@ public class NotificationTypesController(
     [HttpPost("{id:guid}/validate-payload")]
     public async Task<IActionResult> ValidatePayload(Guid id, [FromBody] ValidatePayloadRequest request, CancellationToken ct)
     {
-        var type = await repo.GetByIdAsync(context.TenantId, id, ct);
+        var type = await repo.GetByIdAsync(context.TenantId, context.ApplicationId, id, ct);
         if (type is null) return NotFound();
 
         var result = await validator.ValidateAsync(type.PayloadSchemaJson, request.Payload.GetRawText(), ct);
@@ -76,7 +76,7 @@ public class NotificationTypesController(
     [Authorize(Roles = "Admin")]
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
     {
-        await repo.DeleteAsync(context.TenantId, id, ct);
+        await repo.DeleteAsync(context.TenantId, context.ApplicationId, id, ct);
         return NoContent();
     }
 }

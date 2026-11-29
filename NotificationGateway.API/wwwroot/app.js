@@ -13,7 +13,10 @@ class NotificationGatewayApp {
         this.audioCtx = null;
         this.soundEnabled = true;
         this.lastNotificationId = null;
-        this.auth = this.loadAuth();
+        this.pollTimer = null;
+        // Require fresh login on every visit/reload (in-memory only)
+        localStorage.removeItem('ng_auth');
+        this.auth = null;
 
         this.init();
     }
@@ -21,23 +24,10 @@ class NotificationGatewayApp {
     async init() {
         this.bindUiEvents();
         this.updateAuthUi();
-        await this.startSignalR();
-        this.pollDeliveries();
-    }
-
-    loadAuth() {
-        try {
-            const raw = localStorage.getItem('ng_auth');
-            return raw ? JSON.parse(raw) : null;
-        } catch {
-            return null;
-        }
     }
 
     saveAuth(authObj) {
         this.auth = authObj;
-        if (authObj) localStorage.setItem('ng_auth', JSON.stringify(authObj));
-        else localStorage.removeItem('ng_auth');
         this.updateAuthUi();
     }
 
@@ -51,15 +41,16 @@ class NotificationGatewayApp {
         return headers;
     }
 
-    updateAuthUi() {
-        const btnOpen = document.getElementById('btnOpenAuthModal');
-        const userBadge = document.getElementById('authUserBadge');
+    async updateAuthUi() {
+        const gatePage = document.getElementById('authGatePage');
+        const mainShell = document.getElementById('mainAppShell');
         const adminTabLi = document.getElementById('tab-admin-li');
         const providersTabLi = document.getElementById('tab-providers-li');
 
         if (this.auth && this.auth.token) {
-            btnOpen.classList.add('d-none');
-            userBadge.classList.remove('d-none');
+            gatePage.classList.add('d-none');
+            mainShell.classList.remove('d-none');
+
             document.getElementById('authUserName').textContent = this.auth.fullName || this.auth.email;
             const roleEl = document.getElementById('authUserRole');
             roleEl.textContent = this.auth.role;
@@ -78,15 +69,25 @@ class NotificationGatewayApp {
                     bootstrap.Tab.getOrCreateInstance(document.getElementById('tab-signalr')).show();
                 }
             }
+
+            await this.startSignalR();
+            if (!this.pollTimer) this.pollDeliveries();
         } else {
-            btnOpen.classList.remove('d-none');
-            userBadge.classList.add('d-none');
+            mainShell.classList.add('d-none');
+            gatePage.classList.remove('d-none');
             adminTabLi.classList.add('d-none');
             providersTabLi.classList.add('d-none');
-            if (document.getElementById('tab-admin').classList.contains('active') ||
-                document.getElementById('tab-providers').classList.contains('active')) {
-                bootstrap.Tab.getOrCreateInstance(document.getElementById('tab-signalr')).show();
+
+            if (this.hubConnection) {
+                try { await this.hubConnection.stop(); } catch {}
+                this.hubConnection = null;
             }
+            if (this.pollTimer) {
+                clearInterval(this.pollTimer);
+                this.pollTimer = null;
+            }
+            const pwd = document.getElementById('loginPassword');
+            if (pwd) pwd.value = '';
         }
     }
 
@@ -151,11 +152,13 @@ class NotificationGatewayApp {
         this.updateConnectionStatus('connecting');
 
         if (this.hubConnection) {
-            try { await this.hubConnection.stop(); } catch (e) {}
+            try { await this.hubConnection.stop(); } catch (e) { }
         }
 
         this.hubConnection = new signalR.HubConnectionBuilder()
-            .withUrl('/hubs/notifications')
+            .withUrl('/hubs/notifications', {
+                accessTokenFactory: () => this.auth?.token || ''
+            })
             .withAutomaticReconnect([0, 2000, 5000, 10000, 30000])
             .configureLogging(signalR.LogLevel.Information)
             .build();
@@ -182,13 +185,8 @@ class NotificationGatewayApp {
     }
 
     async joinUserGroup() {
-        if (!this.hubConnection) return;
-        try {
-            await this.hubConnection.invoke('JoinTenantGroup', this.tenantId, this.userId);
-            console.log(`Joined group for tenant ${this.tenantId} / user ${this.userId}`);
-        } catch (err) {
-            console.warn('Join group invocation failed:', err);
-        }
+        // Server automatically derives tenant:user group from validated JWT claims on connect
+        return;
     }
 
     updateConnectionStatus(status) {
@@ -418,7 +416,7 @@ class NotificationGatewayApp {
 
     async refreshWebhooks() {
         try {
-            const resp = await fetch('/api/webhooks/received');
+            const resp = await fetch('/api/webhooks/received', { headers: this.getAuthHeaders(false) });
             if (!resp.ok) return;
 
             const events = await resp.json();
@@ -460,12 +458,15 @@ class NotificationGatewayApp {
     }
 
     pollDeliveries() {
-        // Poll every 3 seconds if active
-        setInterval(() => {
+        if (this.pollTimer) clearInterval(this.pollTimer);
+        this.pollTimer = setInterval(() => {
+            if (!this.auth?.token) return;
             if (this.lastNotificationId) {
                 this.refreshDeliveries();
             }
-            this.refreshWebhooks();
+            if (this.auth.role === 'Admin') {
+                this.refreshWebhooks();
+            }
         }, 3000);
     }
 
@@ -502,7 +503,7 @@ class NotificationGatewayApp {
         document.getElementById('btnRefreshWebhooks').addEventListener('click', () => this.refreshWebhooks());
 
         document.getElementById('btnClearWebhooks').addEventListener('click', async () => {
-            await fetch('/api/webhooks/clear', { method: 'POST' });
+            await fetch('/api/webhooks/clear', { method: 'POST', headers: this.getAuthHeaders(false) });
             await this.refreshWebhooks();
         });
 
@@ -660,7 +661,6 @@ class NotificationGatewayApp {
             const data = await resp.json();
             if (!resp.ok) throw new Error(data.message || 'Login failed');
             this.saveAuth(data);
-            bootstrap.Modal.getInstance(document.getElementById('authModal'))?.hide();
         } catch (err) {
             errEl.textContent = err.message;
             errEl.classList.remove('d-none');
@@ -673,18 +673,16 @@ class NotificationGatewayApp {
         const fullName = document.getElementById('regFullName').value.trim();
         const email = document.getElementById('regEmail').value.trim();
         const password = document.getElementById('regPassword').value;
-        const role = document.getElementById('regRole').value;
 
         try {
             const resp = await fetch('/api/v1/auth/register', {
                 method: 'POST',
                 headers: this.getAuthHeaders(true),
-                body: JSON.stringify({ fullName, email, password, role })
+                body: JSON.stringify({ fullName, email, password })
             });
             const data = await resp.json();
             if (!resp.ok) throw new Error(data.message || 'Registration failed');
             this.saveAuth(data);
-            bootstrap.Modal.getInstance(document.getElementById('authModal'))?.hide();
         } catch (err) {
             errEl.textContent = err.message;
             errEl.classList.remove('d-none');

@@ -12,7 +12,10 @@ public class JwtTokenService(IConfiguration config) : IJwtTokenService
 {
     public string GenerateToken(User user)
     {
-        var secretKey = config["Jwt:SecretKey"] ?? "GenericNotificationGatewaySuperSecretKey_2026_ReplaceInProduction!";
+        var secretKey = config["Jwt:SecretKey"];
+        if (string.IsNullOrWhiteSpace(secretKey) || secretKey.Length < 32)
+            throw new InvalidOperationException("Jwt:SecretKey must be configured with at least 32 characters.");
+
         var issuer = config["Jwt:Issuer"] ?? "NotificationGateway";
         var audience = config["Jwt:Audience"] ?? "NotificationGatewayClients";
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secretKey));

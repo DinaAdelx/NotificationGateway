@@ -39,8 +39,16 @@ builder.Services.AddControllers()
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSignalR();
 
-// JWT Authentication
-var jwtSecret = builder.Configuration["Jwt:SecretKey"] ?? "GenericNotificationGatewaySuperSecretKey_2026_ReplaceInProduction!";
+// JWT Authentication (fail fast in Production if secret is missing or weak)
+var jwtSecret = builder.Configuration["Jwt:SecretKey"];
+if (string.IsNullOrWhiteSpace(jwtSecret) || jwtSecret.Length < 32)
+{
+    if (!builder.Environment.IsDevelopment())
+        throw new InvalidOperationException("Jwt:SecretKey must be configured with at least 32 characters in non-Development environments.");
+
+    // Ephemeral random key if unconfigured in local dev/test
+    jwtSecret = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+}
 var jwtIssuer = builder.Configuration["Jwt:Issuer"] ?? "NotificationGateway";
 var jwtAudience = builder.Configuration["Jwt:Audience"] ?? "NotificationGatewayClients";
 
@@ -56,6 +64,18 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             ValidIssuer = jwtIssuer,
             ValidAudience = jwtAudience,
             IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret))
+        };
+
+        // Support JWT access_token query parameter for SignalR WebSockets
+        options.Events = new JwtBearerEvents
+        {
+            OnMessageReceived = context =>
+            {
+                var accessToken = context.Request.Query["access_token"];
+                if (!string.IsNullOrEmpty(accessToken) && context.HttpContext.Request.Path.StartsWithSegments("/hubs/notifications"))
+                    context.Token = accessToken;
+                return Task.CompletedTask;
+            }
         };
     });
 
@@ -131,8 +151,15 @@ builder.Services.AddScoped<IPayloadValidator, JsonSchemaPayloadValidator>();
 builder.Services.AddScoped<ITemplateRenderer, HandlebarsTemplateRenderer>();
 builder.Services.AddScoped<IPasswordHasher, Pbkdf2PasswordHasher>();
 builder.Services.AddScoped<IJwtTokenService, JwtTokenService>();
-builder.Services.AddSingleton<ICredentialEncryptor>(new AesCredentialEncryptor(
-    builder.Configuration["Security:EncryptionKey"] ?? Convert.ToBase64String(new byte[32])));
+var encryptionKey = builder.Configuration["Security:EncryptionKey"];
+if (string.IsNullOrWhiteSpace(encryptionKey) || Convert.FromBase64String(encryptionKey).All(b => b == 0))
+{
+    if (!builder.Environment.IsDevelopment())
+        throw new InvalidOperationException("Security:EncryptionKey must be a non-zero 32-byte Base64 key in non-Development environments.");
+
+    encryptionKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+}
+builder.Services.AddSingleton<ICredentialEncryptor>(new AesCredentialEncryptor(encryptionKey));
 
 // HTTP Client for providers & webhooks
 builder.Services.AddHttpClient();
@@ -340,7 +367,9 @@ using (var scope = app.Services.CreateScope())
         }
         catch (Exception ex)
         {
-            app.Logger.LogWarning("SQL Server migration attempt: {Message}. Please verify your username and password in appsettings.json.", ex.Message);
+            app.Logger.LogError(ex, "SQL Server migration/seed failed.");
+            if (!app.Environment.IsDevelopment())
+                throw;
         }
     }
     else
@@ -349,9 +378,17 @@ using (var scope = app.Services.CreateScope())
     }
 }
 
-// Serve testing UI from wwwroot
+// Serve testing UI from wwwroot (no-store so updated login gate & scripts load immediately)
 app.UseDefaultFiles();
-app.UseStaticFiles();
+app.UseStaticFiles(new StaticFileOptions
+{
+    OnPrepareResponse = ctx =>
+    {
+        ctx.Context.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+        ctx.Context.Response.Headers.Pragma = "no-cache";
+        ctx.Context.Response.Headers.Expires = "0";
+    }
+});
 
 // Enable Swagger UI (kept accessible at /swagger)
 app.UseSwagger();

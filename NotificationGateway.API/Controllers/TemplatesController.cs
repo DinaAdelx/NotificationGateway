@@ -46,7 +46,7 @@ public class TemplatesController(
     [HttpGet("{id:guid}")]
     public async Task<IActionResult> GetById(Guid id, CancellationToken ct)
     {
-        var t = await repo.GetByIdAsync(context.TenantId, id, ct);
+        var t = await repo.GetByIdAsync(context.TenantId, context.ApplicationId, id, ct);
         if (t is null) return NotFound();
         return Ok(t);
     }

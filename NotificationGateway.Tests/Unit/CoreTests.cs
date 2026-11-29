@@ -201,6 +201,7 @@ public class MultiProviderTests
     private class InMemoryTemplateRepoStub : NotificationGateway.Domain.Interfaces.ITemplateRepository
     {
         public Task<NotificationGateway.Domain.Entities.NotificationTemplate?> GetByIdAsync(Guid tenantId, Guid id, CancellationToken ct = default) => Task.FromResult<NotificationGateway.Domain.Entities.NotificationTemplate?>(null);
+        public Task<NotificationGateway.Domain.Entities.NotificationTemplate?> GetByIdAsync(Guid tenantId, Guid applicationId, Guid id, CancellationToken ct = default) => Task.FromResult<NotificationGateway.Domain.Entities.NotificationTemplate?>(null);
         public Task<NotificationGateway.Domain.Entities.NotificationTemplate?> GetActiveAsync(Guid tenantId, Guid applicationId, Guid notificationTypeId, NotificationGateway.Domain.Enums.NotificationChannel channel, string language, CancellationToken ct = default) => Task.FromResult<NotificationGateway.Domain.Entities.NotificationTemplate?>(null);
         public Task<IReadOnlyList<NotificationGateway.Domain.Entities.NotificationTemplate>> GetAllAsync(Guid tenantId, Guid applicationId, Guid? userId = null, Guid? notificationTypeId = null, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<NotificationGateway.Domain.Entities.NotificationTemplate>>(Array.Empty<NotificationGateway.Domain.Entities.NotificationTemplate>());
         public Task AddAsync(NotificationGateway.Domain.Entities.NotificationTemplate template, CancellationToken ct = default) => Task.CompletedTask;
