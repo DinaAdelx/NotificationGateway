@@ -16,11 +16,13 @@ public class NotificationHub : Hub
         var tenantId = Context.User?.FindFirst("tenant_id")?.Value;
         var userId = Context.User?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
 
-        if (!string.IsNullOrWhiteSpace(tenantId) && !string.IsNullOrWhiteSpace(userId))
+        if (string.IsNullOrWhiteSpace(tenantId) || string.IsNullOrWhiteSpace(userId))
         {
-            await Groups.AddToGroupAsync(Context.ConnectionId, $"{tenantId}:{userId}");
+            Context.Abort();
+            return;
         }
 
+        await Groups.AddToGroupAsync(Context.ConnectionId, $"{tenantId}:{userId}");
         await base.OnConnectedAsync();
     }
 
@@ -66,8 +68,13 @@ public class SignalRNotificationProvider(IHubContext<NotificationHub> hubContext
                 metadata = notification.MetadataJson
             };
 
-            // Deliver ONLY to the tenant-scoped user group (never global Clients.All)
-            var group = $"{notification.TenantId}:{notification.RecipientAddress}";
+            // Deliver ONLY to the tenant-scoped user group (never global Clients.All).
+            // When UserId is present (JWT-submitted notification), target the authenticated UserId
+            // so a caller cannot spoof RecipientAddress to target another user's group (F-10).
+            var targetIdentity = notification.UserId.HasValue
+                ? notification.UserId.Value.ToString()
+                : notification.RecipientAddress;
+            var group = $"{notification.TenantId}:{targetIdentity}";
             await hubContext.Clients.Group(group).SendAsync("OnNotificationReceived", eventPayload, cancellationToken);
             await hubContext.Clients.Group(group).SendAsync("ReceiveNotification", eventPayload, cancellationToken);
 

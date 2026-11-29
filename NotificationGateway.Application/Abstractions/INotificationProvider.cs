@@ -12,7 +12,9 @@ public record RenderedNotification(
     string RecipientAddress,
     string? Subject,
     string Body,
-    string? MetadataJson);
+    string? MetadataJson,
+    int AttemptNumber = 1,
+    Guid? UserId = null);
 
 public record ProviderCapabilities(
     bool SupportsDeliveryReceipt,
@@ -26,7 +28,8 @@ public record ProviderSendResult(
     bool IsRetryable,
     FailureCategory FailureCategory,
     string? ErrorCode,
-    string? SafeErrorMessage);
+    string? SafeErrorMessage,
+    bool IsSimulated = false);
 
 public interface INotificationProvider
 {

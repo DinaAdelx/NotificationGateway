@@ -15,7 +15,8 @@ public class TenantResolutionMiddleware(RequestDelegate next)
         HttpContext context,
         NotificationContext notifContext,
         NotificationGatewayDbContext db,
-        IPasswordHasher hasher)
+        IPasswordHasher hasher,
+        IHostEnvironment? env = null)
     {
         Guid headerTenantId = Guid.Empty;
         Guid headerAppId = Guid.Empty;
@@ -27,8 +28,10 @@ public class TenantResolutionMiddleware(RequestDelegate next)
         // 1. JWT Bearer Authentication (strictly enforces claim-based tenant isolation — fail-closed)
         if (context.User.Identity?.IsAuthenticated == true)
         {
-            var tenantClaim = context.User.FindFirst("tenant_id")?.Value;
-            var appClaim = context.User.FindFirst("app_id")?.Value;
+            var tenantClaim = context.User.FindFirst("tenant_id")?.Value
+                           ?? context.User.FindFirst("http://schemas.microsoft.com/ws/2008/06/identity/claims/tenant_id")?.Value;
+            var appClaim = context.User.FindFirst("app_id")?.Value
+                        ?? context.User.FindFirst("http://schemas.microsoft.com/ws/2008/06/identity/claims/app_id")?.Value;
 
             if (!Guid.TryParse(tenantClaim, out var claimTenantId) || claimTenantId == Guid.Empty ||
                 !Guid.TryParse(appClaim, out var claimAppId) || claimAppId == Guid.Empty)
@@ -41,23 +44,35 @@ public class TenantResolutionMiddleware(RequestDelegate next)
             notifContext.TenantId = claimTenantId;
             notifContext.ApplicationId = claimAppId;
 
-            // Prevent cross-tenant header spoofing
+            // Prevent cross-tenant header spoofing with descriptive diagnostic message
             if (hasTenantHeader && headerTenantId != notifContext.TenantId)
             {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                await context.Response.WriteAsJsonAsync(new { message = "Cross-tenant header mismatch is forbidden." });
+                await context.Response.WriteAsJsonAsync(new
+                {
+                    message = $"Cross-tenant header mismatch is forbidden. Token tenant is '{notifContext.TenantId}', but request header X-Tenant-Id is '{headerTenantId}'."
+                });
                 return;
             }
 
             if (hasAppHeader && headerAppId != notifContext.ApplicationId)
             {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                await context.Response.WriteAsJsonAsync(new { message = "Cross-application header mismatch is forbidden." });
+                await context.Response.WriteAsJsonAsync(new
+                {
+                    message = $"Cross-application header mismatch is forbidden. Token application is '{notifContext.ApplicationId}', but request header X-Application-Id is '{headerAppId}'."
+                });
                 return;
             }
 
-            notifContext.ClientId = context.User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? string.Empty;
-            notifContext.IsSystemAdministrator = context.User.IsInRole("Admin");
+            notifContext.ClientId = context.User.FindFirst(ClaimTypes.NameIdentifier)?.Value
+                                 ?? context.User.FindFirst("sub")?.Value
+                                 ?? string.Empty;
+            notifContext.IsSystemAdministrator = context.User.IsInRole("Admin")
+                                              || context.User.HasClaim(c => (c.Type == ClaimTypes.Role || c.Type == "role") && c.Value == "Admin");
+            notifContext.IsApiKeyAuthenticated = false;
+            notifContext.UserEmail = context.User.FindFirst(ClaimTypes.Email)?.Value
+                                  ?? context.User.FindFirst("email")?.Value;
 
             await next(context);
             return;
@@ -88,6 +103,8 @@ public class TenantResolutionMiddleware(RequestDelegate next)
             notifContext.TenantId = matched.TenantId;
             notifContext.ApplicationId = matched.Id;
             notifContext.ClientId = matched.ClientId;
+            notifContext.IsApiKeyAuthenticated = true;
+            notifContext.Permissions = new[] { "notifications:app", "preferences:manage" };
 
             var claims = new[]
             {
@@ -103,11 +120,27 @@ public class TenantResolutionMiddleware(RequestDelegate next)
             return;
         }
 
-        // 3. Public Auth routes (/api/v1/auth/login & /register) allow explicit headers or seeded default tenant
+        // 3. Public Auth routes (/api/v1/auth/login & /register):
+        // Default demo tenant/app fallback is ONLY allowed in Development (F-21).
         if (context.Request.Path.StartsWithSegments("/api/v1/auth"))
         {
-            notifContext.TenantId = hasTenantHeader ? headerTenantId : FallbackTenantId;
-            notifContext.ApplicationId = hasAppHeader ? headerAppId : FallbackAppId;
+            if (hasTenantHeader && hasAppHeader)
+            {
+                // Validate that the requested application belongs to the requested tenant
+                var appExists = await db.ApplicationClients
+                    .AsNoTracking()
+                    .AnyAsync(a => a.Id == headerAppId && a.TenantId == headerTenantId && a.IsActive, context.RequestAborted);
+                if (appExists)
+                {
+                    notifContext.TenantId = headerTenantId;
+                    notifContext.ApplicationId = headerAppId;
+                }
+            }
+            else if (env?.IsDevelopment() ?? true)
+            {
+                notifContext.TenantId = hasTenantHeader ? headerTenantId : FallbackTenantId;
+                notifContext.ApplicationId = hasAppHeader ? headerAppId : FallbackAppId;
+            }
         }
 
         await next(context);

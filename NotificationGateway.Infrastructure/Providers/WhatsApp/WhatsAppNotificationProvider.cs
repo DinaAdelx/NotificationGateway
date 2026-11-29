@@ -2,6 +2,7 @@ using NotificationGateway.Application.Abstractions;
 using NotificationGateway.Domain.Entities;
 using NotificationGateway.Domain.Enums;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
 using System.Text;
@@ -9,17 +10,14 @@ using System.Text;
 namespace NotificationGateway.Infrastructure.Providers.WhatsApp;
 
 /// <summary>
-/// WhatsApp provider using Green API (https://green-api.com) — free developer tier.
-/// Falls back to simulation mode if no credentials are configured.
-/// Green API endpoint: POST https://api.green-api.com/waInstance{IdInstance}/sendMessage/{ApiToken}
-/// Phone format sent as chatId: "201234567890@c.us"  (country code + local number, no +)
+/// WhatsApp provider using Green API (https://green-api.com).
 /// </summary>
 public class WhatsAppNotificationProvider(
     HttpClient httpClient,
     IConfiguration configuration,
-    ILogger<WhatsAppNotificationProvider> logger) : INotificationProvider
+    ILogger<WhatsAppNotificationProvider> logger,
+    IHostEnvironment? env = null) : INotificationProvider
 {
-    // ── Green API base URL (can be overridden per-tenant via ConfigurationJson)
     private const string GreenApiBase = "https://api.green-api.com";
 
     public string ProviderCode => "WHATSAPP";
@@ -28,21 +26,28 @@ public class WhatsAppNotificationProvider(
 
     public async Task<ProviderSendResult> SendAsync(
         RenderedNotification notification,
-        TenantProviderConfiguration configuration,
+        TenantProviderConfiguration configuration_,
         CancellationToken cancellationToken)
     {
         try
         {
-            // 1. Resolve config: appsettings.json first, then DB ConfigurationJson
-            var cfg = ResolveConfig(configuration.ConfigurationJson);
+            var allowSimulation = env == null || env.IsDevelopment() || configuration.GetValue<bool>("Providers:AllowSimulation");
+            var cfg = ResolveConfig(configuration_.ConfigurationJson);
 
-            // 2. Simulation mode — no real credentials
             if (cfg == null || string.IsNullOrWhiteSpace(cfg.IdInstance) || string.IsNullOrWhiteSpace(cfg.ApiToken))
             {
+                if (!allowSimulation)
+                {
+                    logger.LogError("[WhatsApp] Credentials missing in non-Development environment.");
+                    return new ProviderSendResult(false, null, "unconfigured", false,
+                        FailureCategory.InvalidCredentials, "PROVIDER_NOT_CONFIGURED",
+                        "WhatsApp provider credentials are not configured.");
+                }
+
                 logger.LogInformation("[WhatsApp Simulated] To: {Recipient} | Body: {Body}",
                     notification.RecipientAddress, notification.Body);
                 return new ProviderSendResult(true, $"wamid.sim_{Guid.NewGuid():N}", "simulated",
-                    false, FailureCategory.None, null, null);
+                    false, FailureCategory.None, null, null, IsSimulated: true);
             }
 
             // 3. Build Green API endpoint

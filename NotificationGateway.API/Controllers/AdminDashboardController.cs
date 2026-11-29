@@ -52,7 +52,7 @@ public class AdminDashboardController(
 
         var deliveriesBase = db.NotificationDeliveries
             .AsNoTracking()
-            .Where(d => d.TenantId == tenantId);
+            .Where(d => d.TenantId == tenantId && d.Notification.ApplicationId == appId);
 
         var totalDeliveries = await deliveriesBase.CountAsync(ct);
         var sentDeliveries = await deliveriesBase.CountAsync(

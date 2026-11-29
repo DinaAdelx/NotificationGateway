@@ -2,6 +2,7 @@ using NotificationGateway.Application.Abstractions;
 using NotificationGateway.Domain.Entities;
 using NotificationGateway.Domain.Enums;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
 using System.Text;
@@ -10,12 +11,12 @@ namespace NotificationGateway.Infrastructure.Providers.Sms;
 
 /// <summary>
 /// SMS provider using Vonage REST API (https://rest.nexmo.com/sms/json).
-/// Falls back to simulation mode if no credentials are configured.
 /// </summary>
 public class SmsNotificationProvider(
     HttpClient httpClient,
     IConfiguration configuration,
-    ILogger<SmsNotificationProvider> logger) : INotificationProvider
+    ILogger<SmsNotificationProvider> logger,
+    IHostEnvironment? env = null) : INotificationProvider
 {
     private const string VonageSmsUrl = "https://rest.nexmo.com/sms/json";
 
@@ -25,19 +26,27 @@ public class SmsNotificationProvider(
 
     public async Task<ProviderSendResult> SendAsync(
         RenderedNotification notification,
-        TenantProviderConfiguration configuration,
+        TenantProviderConfiguration configuration_,
         CancellationToken cancellationToken)
     {
         try
         {
-            var cfg = ResolveConfig(configuration.ConfigurationJson);
+            var allowSimulation = env == null || env.IsDevelopment() || configuration.GetValue<bool>("Providers:AllowSimulation");
+            var cfg = ResolveConfig(configuration_.ConfigurationJson);
 
-            // Simulation mode — no real credentials
             if (cfg == null || string.IsNullOrWhiteSpace(cfg.ApiKey) || string.IsNullOrWhiteSpace(cfg.ApiSecret))
             {
+                if (!allowSimulation)
+                {
+                    logger.LogError("[SMS] Credentials missing in non-Development environment.");
+                    return new ProviderSendResult(false, null, "unconfigured", false,
+                        FailureCategory.InvalidCredentials, "PROVIDER_NOT_CONFIGURED",
+                        "SMS provider credentials are not configured.");
+                }
+
                 logger.LogInformation("[SMS Simulated] To: {Recipient} | Text: {Text}",
                     notification.RecipientAddress, notification.Body);
-                return new ProviderSendResult(true, $"SM{Guid.NewGuid():N}", "simulated", false, FailureCategory.None, null, null);
+                return new ProviderSendResult(true, $"SM{Guid.NewGuid():N}", "simulated", false, FailureCategory.None, null, null, IsSimulated: true);
             }
 
             // Vonage expects international format without '+' (e.g. 201012345678)

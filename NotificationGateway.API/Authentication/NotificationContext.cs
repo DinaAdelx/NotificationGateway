@@ -9,4 +9,6 @@ public class NotificationContext : INotificationContext
     public string ClientId { get; set; } = string.Empty;
     public IReadOnlyCollection<string> Permissions { get; set; } = Array.Empty<string>();
     public bool IsSystemAdministrator { get; set; }
+    public bool IsApiKeyAuthenticated { get; set; }
+    public string? UserEmail { get; set; }
 }

@@ -25,9 +25,25 @@ public class UserPreferencesController(
         TimeOnly? QuietHoursEnd = null,
         string? QuietHoursTimezone = "UTC");
 
+    private bool CanAccessExternalUser(string externalUserId)
+    {
+        if (context.IsSystemAdministrator)
+            return true;
+
+        if (context.IsApiKeyAuthenticated)
+            return context.Permissions.Contains("preferences:manage");
+
+        // Customer JWT: only allow accessing their own trusted identity
+        return string.Equals(externalUserId, context.ClientId, StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrWhiteSpace(context.UserEmail) && string.Equals(externalUserId, context.UserEmail, StringComparison.OrdinalIgnoreCase));
+    }
+
     [HttpGet("{externalUserId}")]
     public async Task<IActionResult> Get(string externalUserId, CancellationToken ct)
     {
+        if (!CanAccessExternalUser(externalUserId))
+            return Forbid();
+
         var pref = await repo.GetByExternalUserIdAsync(context.TenantId, context.ApplicationId, externalUserId, ct);
         if (pref is null) return NotFound();
         return Ok(pref);
@@ -36,9 +52,27 @@ public class UserPreferencesController(
     [HttpPut]
     public async Task<IActionResult> Upsert([FromBody] UpsertPreferenceRequest request, CancellationToken ct)
     {
+        if (string.IsNullOrWhiteSpace(request.ExternalUserId) || request.ExternalUserId.Length > 200)
+            return BadRequest(new { message = "ExternalUserId is required and must be <= 200 characters." });
+
+        if (!CanAccessExternalUser(request.ExternalUserId))
+            return Forbid();
+
+        if (!string.IsNullOrWhiteSpace(request.QuietHoursTimezone))
+        {
+            try { TimeZoneInfo.FindSystemTimeZoneById(request.QuietHoursTimezone); }
+            catch (TimeZoneNotFoundException)
+            {
+                return BadRequest(new { message = $"Invalid timezone ID '{request.QuietHoursTimezone}'." });
+            }
+        }
+
         var pref = await repo.GetByExternalUserIdAsync(context.TenantId, context.ApplicationId, request.ExternalUserId, ct);
         var isNew = pref is null;
         pref ??= UserPreference.Create(context.TenantId, context.ApplicationId, request.ExternalUserId);
+
+        if (!string.IsNullOrWhiteSpace(request.PreferredLanguage))
+            pref.SetPreferredLanguage(request.PreferredLanguage);
 
         pref.PreferredChannels.Clear();
         if (request.PreferredChannels is not null)

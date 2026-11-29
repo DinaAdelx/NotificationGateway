@@ -1,17 +1,21 @@
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using NotificationGateway.Application.Abstractions;
 using NotificationGateway.Domain.Entities;
 using NotificationGateway.Domain.Enums;
+using NotificationGateway.Infrastructure.Security;
 using System.Diagnostics;
 using System.Net;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
 namespace NotificationGateway.Infrastructure.Providers.Webhook;
 
-public class WebhookNotificationProvider(HttpClient httpClient, ILogger<WebhookNotificationProvider> logger) : INotificationProvider
+public class WebhookNotificationProvider(
+    HttpClient httpClient,
+    ILogger<WebhookNotificationProvider> logger,
+    IHostEnvironment? env = null) : INotificationProvider
 {
     public string ProviderCode => "WEBHOOK";
     public NotificationChannel Channel => NotificationChannel.Webhook;
@@ -26,10 +30,12 @@ public class WebhookNotificationProvider(HttpClient httpClient, ILogger<WebhookN
         if (string.IsNullOrWhiteSpace(targetUrl))
             return new ProviderSendResult(false, null, "failed", false, FailureCategory.InvalidRecipient, "MISSING_URL", "Webhook Target URL is required.");
 
-        var (isSafe, reason) = await ValidateTargetUrlAsync(targetUrl, allowHttpLocalhost: false, cancellationToken);
+        var allowLocalTest = env?.IsDevelopment() == true && IsLocalTestReceiverUrl(targetUrl);
+        var (isSafe, reason) = await ValidateTargetUrlAsync(targetUrl, allowHttpLocalhost: allowLocalTest, cancellationToken);
         if (!isSafe)
         {
-            logger.LogWarning("Blocked unsafe webhook URL {Url}: {Reason}", targetUrl, reason);
+            var safePath = Uri.TryCreate(targetUrl, UriKind.Absolute, out var u) ? u.GetLeftPart(UriPartial.Path) : "(invalid)";
+            logger.LogWarning("Blocked unsafe webhook URL {Url}: {Reason}", safePath, reason);
             return new ProviderSendResult(false, null, "blocked", false, FailureCategory.InvalidRecipient, "SSRF_BLOCKED", reason);
         }
 
@@ -40,8 +46,9 @@ public class WebhookNotificationProvider(HttpClient httpClient, ILogger<WebhookN
                 : null;
 
             var secretKey = config?.SecretKey ?? string.Empty;
-            var eventId = notification.NotificationId.ToString("N");
+            var eventId = notification.DeliveryId.ToString("N");
             var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+            var attempt = Math.Max(1, notification.AttemptNumber).ToString();
 
             var payloadObject = new
             {
@@ -58,14 +65,15 @@ public class WebhookNotificationProvider(HttpClient httpClient, ILogger<WebhookN
             };
 
             var payloadJson = JsonSerializer.Serialize(payloadObject);
-            var signature = ComputeHmacSha256(payloadJson, secretKey);
+            var canonical = BuildCanonicalMessage(timestamp, eventId, attempt, payloadJson);
+            var signature = ComputeHmacSha256(canonical, secretKey);
 
             using var request = new HttpRequestMessage(HttpMethod.Post, targetUrl);
             request.Content = new StringContent(payloadJson, Encoding.UTF8, "application/json");
             request.Headers.Add("X-Hub-Signature-256", signature);
             request.Headers.Add("X-Webhook-Timestamp", timestamp);
             request.Headers.Add("X-Event-ID", eventId);
-            request.Headers.Add("X-Delivery-Attempt", "1");
+            request.Headers.Add("X-Delivery-Attempt", attempt);
 
             var sw = Stopwatch.StartNew();
             var response = await httpClient.SendAsync(request, cancellationToken);
@@ -91,76 +99,22 @@ public class WebhookNotificationProvider(HttpClient httpClient, ILogger<WebhookN
         }
     }
 
-    public static async Task<(bool IsSafe, string? Reason)> ValidateTargetUrlAsync(
+    public static bool IsLocalTestReceiverUrl(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri)
+        && uri.IsLoopback
+        && uri.AbsolutePath.Equals("/api/webhooks/receive-test", StringComparison.OrdinalIgnoreCase);
+
+    public static string BuildCanonicalMessage(string timestamp, string eventId, string attempt, string rawBody) =>
+        $"v1.{timestamp}.{eventId}.{attempt}.{rawBody}";
+
+    public static Task<(bool IsSafe, string? Reason)> ValidateTargetUrlAsync(
         string url,
         bool allowHttpLocalhost = false,
         CancellationToken ct = default)
-    {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
-            return (false, "Invalid webhook URL.");
-
-        if (uri.Scheme != Uri.UriSchemeHttps && !(allowHttpLocalhost && uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback))
-            return (false, "Only HTTPS webhook URLs are allowed.");
-
-        if (IPAddress.TryParse(uri.Host, out var literalIp))
-        {
-            if (IsPrivateOrReservedIp(literalIp))
-                return (false, $"Destination IP '{literalIp}' is blocked (private/loopback/link-local).");
-            return (true, null);
-        }
-
-        if (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
-            return (false, "Localhost webhook destinations are blocked.");
-
-        try
-        {
-            var addresses = await Dns.GetHostAddressesAsync(uri.Host, ct);
-            if (addresses.Length == 0)
-                return (false, "Unable to resolve webhook host.");
-
-            foreach (var ip in addresses)
-            {
-                if (IsPrivateOrReservedIp(ip))
-                    return (false, $"Resolved IP '{ip}' is blocked (private/loopback/link-local).");
-            }
-        }
-        catch (SocketException)
-        {
-            return (false, "Failed to resolve webhook hostname.");
-        }
-
-        return (true, null);
-    }
+        => OutboundUrlValidator.ValidateTargetUrlAsync(url, allowHttpLocalhost, ct);
 
     public static bool IsPrivateOrReservedIp(IPAddress ip)
-    {
-        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
-
-        if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.Equals(IPAddress.IPv6None))
-            return true;
-
-        var bytes = ip.GetAddressBytes();
-        if (ip.AddressFamily == AddressFamily.InterNetwork)
-        {
-            return bytes[0] == 10                                      // 10.0.0.0/8
-                || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) // 172.16.0.0/12
-                || (bytes[0] == 192 && bytes[1] == 168)                 // 192.168.0.0/16
-                || (bytes[0] == 169 && bytes[1] == 254)                 // 169.254.0.0/16 (link-local / cloud metadata)
-                || bytes[0] == 127                                      // 127.0.0.0/8
-                || bytes[0] == 0                                        // 0.0.0.0/8
-                || (bytes[0] >= 224);                                   // Multicast & reserved
-        }
-
-        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
-        {
-            return ip.IsIPv6LinkLocal
-                || ip.IsIPv6Multicast
-                || ip.IsIPv6SiteLocal
-                || (bytes[0] & 0xFE) == 0xFC; // fc00::/7 Unique Local Address
-        }
-
-        return false;
-    }
+        => OutboundUrlValidator.IsPrivateOrReservedIp(ip);
 
     public static string ComputeHmacSha256(string payload, string secret)
     {

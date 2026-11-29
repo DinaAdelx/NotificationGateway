@@ -82,3 +82,72 @@ This file tracks all improvements and changes made to the **Multi-Tenant Notific
   - Removed `localStorage` auto-login so users must log in on every fresh visit/page reload.
   - SignalR connection and delivery polling start only after successful authentication, and stop immediately on Logout.
 - **[`Program.cs`](NotificationGateway.API/Program.cs)** & **[`index.html`](NotificationGateway.API/wwwroot/index.html)**: Added `Cache-Control: no-store` on static files and cache-busted `app.js?v=20261129` so browsers never serve the pre-login-gate cached UI.
+
+---
+
+## 2026-11-29 — Second-Stage Review Remediation (Findings F-01 to F-35 & Regression Matrix R-01 to R-34)
+
+### 1. Data Safety & Lifecycle
+- **F-01 (Startup Data Deletion Resolved)**: Removed the global `DELETE FROM TenantProviderConfigurations WHERE UserId IS NULL;` statement from `Program.cs`. Existing tenant-wide provider configurations are never purged on startup or restart.
+- **F-11 (Outbox Recovery & Orphaned Deliveries)**: Added `RecoverOrphanedPendingDeliveriesAsync` in `OutboxProcessor.cs` to re-enqueue any delivery saved in `Pending` state if a server crash occurred before Hangfire job registration. Added `DeliveryStatus.DispatchQueued`.
+- **F-12 (Notification Lifecycle Status Aggregation)**: Updated `DeliveryDispatcher.cs` to maintain accurate aggregate notification states (`Queued` -> `Processing` -> `Sent` / `Delivered` / `Simulated` / `Retrying` / `Failed` / `DeadLettered` / `Cancelled`) upon delivery completions.
+- **F-13 (Cancellation Cleanup)**: In `CancelNotificationHandler.cs` and `DeliveryDispatcher.cs`, cancelling a notification immediately marks all `Pending` or `Retrying` delivery rows as `Cancelled` to prevent orphaned background executions.
+- **F-14 (Enforce `AllowedChannels`)**: `SubmitNotificationHandler.cs` now strictly validates incoming channels against `NotificationTypeDefinition.AllowedChannels`, checks for channel-specific required recipient attributes, deduplicates channels, and returns `400 Bad Request` if invalid.
+- **F-15 (Truthful Provider Delivery & Simulation Guard)**: In `SmtpEmailProvider`, `SmsNotificationProvider`, `WhatsAppNotificationProvider`, `PushNotificationProvider`, and `VoiceNotificationProvider`, missing credentials return `IsSuccess = false` (`InvalidCredentials` / `PROVIDER_NOT_CONFIGURED`) in non-Development environments unless `Providers:AllowSimulation` is explicitly enabled. Added `DeliveryStatus.Simulated`.
+
+### 2. Authorization, IDOR, & Boundary Hardening
+- **F-02 (Customer Notification Ownership)**: Added `RequestingUserId` and `IsPrivileged` checks in `GetNotificationHandler.cs`, `CancelNotificationHandler.cs`, and `NotificationsController.cs` (for `GET /api/v1/notifications/{id}` and `GET .../deliveries`). Customers can only read and cancel their own notifications.
+- **F-03 (User Preference Isolation)**: `UserPreferencesController.cs` enforces that Customer tokens can only inspect or update preferences for their own authenticated identity (`context.ClientId` or email). Arbitrary user management is restricted to Admin or API keys with `preferences:manage` permission.
+- **F-04 (Provider Resolver Isolation)**: In `ProviderResolver.cs`, provider configuration resolution never falls back to another user's credentials. If a user has no user-specific configuration, only tenant-wide (`UserId == null`) configurations are selected. The same rule is enforced in `ResolveFallbacksAsync`.
+- **F-19 & F-20 (Provider Configuration API Hardening)**: In `ProviderConfigurationsController.cs`, `GetAll` and `GetById` are customer-scoped (returning `ProviderConfigSummaryDto` without exposing ciphertext). Upserting tenant-wide configurations (`UserId == null`) requires `Admin` role or explicit permission; API keys without permission are forbidden.
+- **F-21 (Default Tenant/App Fallback Guard)**: In `TenantResolutionMiddleware.cs`, fallback to demo tenant/application GUIDs on auth routes is strictly restricted to Development (`env.IsDevelopment()`). Outside Development, valid tenant and application contexts are required.
+- **F-22 (Bootstrap Administrator Provisioning)**: `Program.cs` now checks if any Admin exists on startup. If not, it safely bootstraps an Administrator account using `Admin:BootstrapEmail` / `Admin:BootstrapPassword` (or development defaults).
+
+### 3. Network Security, SSRF & HMAC
+- **F-05 & F-06 (SSRF Defense across Webhook, Push & Voice)**: Implemented `OutboundUrlValidator.cs` and safe `SocketsHttpHandler` with `AllowAutoRedirect = false` and DNS connect-time IP pinning (`ConnectCallback`) to defeat HTTP redirect bypasses and DNS rebinding (TOCTOU) across Webhook, Push, and Voice providers.
+- **F-07 & F-30 (Cryptographic Webhook HMAC & Replay Binding)**: Updated `WebhookNotificationProvider.cs` and `WebhooksController.cs` to calculate and verify HMAC-SHA256 signatures over a canonical message `v1.{timestamp}.{eventId}.{attempt}.{rawBody}`, binding headers to the signed payload. Event ID is generated per delivery (`DeliveryId`).
+- **F-08 (Tenant-Isolated Webhook History)**: `WebhooksController.cs` now associates every webhook event with `TenantId` and scopes `GET /api/webhooks/received` and `POST /api/webhooks/clear` strictly to the authenticated tenant.
+- **F-09 & F-31 (Webhook Test Secrets)**: Removed insecure hardcoded secrets in production. Test receiver requires configured secret or defaults safely only in Development.
+- **F-10 (SignalR Identity Consistency)**: In `SignalRNotificationProvider.cs`, notifications submitted by authenticated JWT users target the authenticated `UserId` group (`{TenantId}:{UserId}`), ensuring reliable alignment with the Hub's claim-derived connection group.
+- **F-16 (XSS Mitigation in Frontend UI)**: Wrapped notification body rendering in `app.js` with `this.escapeHtml(...)` to prevent stored/reflected script injection.
+
+### 4. Configuration, Runtime & Correctness
+- **Framework & IDE Compatibility**: Configured all projects to target `net9.0` with up-to-date packages (`Microsoft.AspNetCore.Authentication.JwtBearer` 9.0.0, `Microsoft.EntityFrameworkCore` 9.0.0) ensuring 100% full compatibility with Visual Studio 2022 (v17.x) without requiring Visual Studio 18.0+.
+- **F-18 (AES-GCM Migration Diagnostics)**: `ProviderConfigurationsController.cs` and `DeliveryDispatcher.cs` detect legacy non-GCM (`v1:`) ciphertext and clearly report `RequiresReconfiguration` and configuration errors instead of silently failing.
+- **F-23 (Development Ephemeral JWT Secret Wiring)**: Fixed `Program.cs` to pass ephemeral dev JWT secrets directly into `JwtTokenService` so clean dev environments issue valid tokens.
+- **F-24 (Hangfire Production Fail-Fast)**: Prohibited silent in-memory Hangfire fallback in non-Development environments.
+- **F-25 (NotificationType DELETE Persistence)**: Injected `IUnitOfWork` into `NotificationTypesController.cs` and called `SaveChangesAsync(ct)` upon deletion.
+- **F-26 (`PreferredLanguage` Support)**: Added `UserPreference.SetPreferredLanguage` and applied preferred language in `OutboxProcessor.cs` to dynamically configure notification localization.
+- **F-27 (Scheduled Quiet-Hours Enforcement)**: `OutboxProcessor.cs` and `DeliveryDispatcher.cs` evaluate `ScheduledAt` and `QuietHours` as complementary constraints, rescheduling deliveries that would land inside quiet hours.
+- **F-28 (Admin Dashboard App Scope)**: Scoped delivery KPI counts in `AdminDashboardController.cs` to both `TenantId` and `ApplicationId`.
+- **F-29 (Routing Priority Ordering)**: In `ProviderResolver.cs`, exact priority matches take precedence over wildcard priority rules.
+- **F-32 (Empty Connection String Handling)**: `Program.cs` uses `!string.IsNullOrWhiteSpace(...)` across candidate connection strings before choosing defaults.
+- **F-34 (Idempotency Concurrency Handling)**: `SubmitNotificationHandler.cs` catches unique constraint violations on `IdempotencyKey` and safely returns the existing notification without throwing 500 errors.
+- **F-35 (Password Hashing & Rate Limiting)**: Upgraded `Pbkdf2PasswordHasher.cs` to 600,000 iterations (`v2$600000$salt$hash` with backwards compatibility for legacy hashes) and added ASP.NET Core rate limiting on `/api/v1/auth/*` endpoints.
+
+### 5. Automated Regression Test Suite (54/54 Tests Passing)
+- Added [`NotificationGateway.Tests/Regression/RegressionTestsV2.cs`](NotificationGateway.Tests/Regression/RegressionTestsV2.cs) covering the complete review matrix (R-01 through R-34).
+- Added `JwtTokenService_GeneratesValidAdminToken_WithRoleAndTenantClaims` in [`SecurityAndReliabilityTests.cs`](NotificationGateway.Tests/Security/SecurityAndReliabilityTests.cs).
+- Suite increased to **54 automated tests**, with **100% passing (54 passed, 0 failed, 0 skipped)**.
+
+---
+
+## 2026-11-29 — Bearer Token Handling & Swagger Authorization Hardening
+
+### 1. Resilient Authorization Header Parsing (`Program.cs`)
+- Added multi-format JWT extraction in `JwtBearerEvents.OnMessageReceived`:
+  - Strips leading `Bearer ` prefixes idempotently (supporting `Bearer <token>`, `Bearer Bearer <token>`, and raw `<token>` pasted into Swagger or Postman).
+  - Strips surrounding quotes (e.g., `"eyJ..."` copied directly from JSON responses).
+  - Preserves SignalR WebSocket query string extraction (`access_token`).
+  - Added structured diagnostic logging in `OnAuthenticationFailed` and `OnChallenge`.
+
+### 2. Dual Claim Emission & .NET 9 Claim Type Mapping (`JwtTokenService.cs` & `TenantResolutionMiddleware.cs`)
+- Emits both standard XML claim types and short JSON claim types (`ClaimTypes.Role` + `"role"`, `ClaimTypes.NameIdentifier` + `"sub"`, `ClaimTypes.Email` + `"email"`).
+- Explicitly configured `RoleClaimType = ClaimTypes.Role` and `NameClaimType = ClaimTypes.NameIdentifier` on `TokenValidationParameters`.
+- Hardened `TenantResolutionMiddleware` to recognize both `"role"` and `ClaimTypes.Role` for `IsSystemAdministrator` and `[Authorize(Roles = "Admin")]`.
+
+### 3. Stable Local Development Secrets (`appsettings.json`)
+- Populated `Jwt:SecretKey` and `Security:EncryptionKey` in `appsettings.json` with stable development keys so server restarts or non-Development profile launches never randomize secrets or invalidate active tokens.
+
+### 4. Descriptive Cross-Tenant Error Diagnostics (`TenantResolutionMiddleware.cs`)
+- Enhanced cross-tenant and cross-application mismatch error messages to include the token GUID and header GUID, instantly highlighting any mismatched header values in Swagger.

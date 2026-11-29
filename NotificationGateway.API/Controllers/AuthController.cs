@@ -1,6 +1,7 @@
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using NotificationGateway.API.Authentication;
 using NotificationGateway.Application.Users.LoginUser;
 using NotificationGateway.Application.Users.RegisterUser;
@@ -30,6 +31,7 @@ public class AuthController(
         string Password);
 
     [HttpPost("register")]
+    [EnableRateLimiting("auth")]
     public async Task<IActionResult> Register([FromBody] RegisterRequest request, CancellationToken ct)
     {
         if (context.TenantId == Guid.Empty || context.ApplicationId == Guid.Empty)
@@ -90,6 +92,7 @@ public class AuthController(
     }
 
     [HttpPost("login")]
+    [EnableRateLimiting("auth")]
     public async Task<IActionResult> Login([FromBody] LoginRequest request, CancellationToken ct)
     {
         if (context.TenantId == Guid.Empty || context.ApplicationId == Guid.Empty)

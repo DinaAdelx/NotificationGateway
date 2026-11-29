@@ -1,7 +1,9 @@
+using System.Security.Claims;
 using Hangfire;
 using Hangfire.MemoryStorage;
 using Hangfire.SqlServer;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
@@ -36,7 +38,16 @@ builder.Services.AddControllers()
         options.JsonSerializerOptions.DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull;
         options.JsonSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter());
     });
-builder.Services.AddEndpointsApiExplorer();
+// Rate limiting for auth endpoints (F-35)
+builder.Services.AddRateLimiter(options =>
+{
+    options.AddFixedWindowLimiter("auth", opt =>
+    {
+        opt.PermitLimit = 30;
+        opt.Window = TimeSpan.FromMinutes(1);
+        opt.QueueLimit = 0;
+    });
+});
 builder.Services.AddSignalR();
 
 // JWT Authentication (fail fast in Production if secret is missing or weak)
@@ -63,17 +74,58 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             ValidateIssuerSigningKey = true,
             ValidIssuer = jwtIssuer,
             ValidAudience = jwtAudience,
-            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret))
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret)),
+            RoleClaimType = ClaimTypes.Role,
+            NameClaimType = ClaimTypes.NameIdentifier,
+            ClockSkew = TimeSpan.FromMinutes(2)
         };
 
-        // Support JWT access_token query parameter for SignalR WebSockets
+        // Resilient JWT extraction for SignalR, Swagger, and raw Authorization headers
         options.Events = new JwtBearerEvents
         {
             OnMessageReceived = context =>
             {
+                // 1. Support JWT access_token query parameter for SignalR WebSockets
                 var accessToken = context.Request.Query["access_token"];
                 if (!string.IsNullOrEmpty(accessToken) && context.HttpContext.Request.Path.StartsWithSegments("/hubs/notifications"))
+                {
                     context.Token = accessToken;
+                    return Task.CompletedTask;
+                }
+
+                // 2. Resilient Authorization header parsing:
+                // Accepts "Bearer <token>", "Bearer Bearer <token>", or raw "<token>" pasted into Swagger/Postman
+                var authHeader = context.Request.Headers.Authorization.ToString();
+                if (!string.IsNullOrWhiteSpace(authHeader))
+                {
+                    var raw = authHeader.Trim();
+                    while (raw.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                    {
+                        raw = raw["Bearer ".Length..].Trim();
+                    }
+                    if (raw.StartsWith('\"') && raw.EndsWith('\"') && raw.Length > 2)
+                    {
+                        raw = raw[1..^1].Trim();
+                    }
+                    if (!string.IsNullOrEmpty(raw))
+                    {
+                        context.Token = raw;
+                    }
+                }
+                return Task.CompletedTask;
+            },
+            OnAuthenticationFailed = context =>
+            {
+                var logger = context.HttpContext.RequestServices.GetRequiredService<ILogger<Program>>();
+                logger.LogWarning("JWT Authentication failed for path '{Path}': {Message}",
+                    context.HttpContext.Request.Path, context.Exception.Message);
+                return Task.CompletedTask;
+            },
+            OnChallenge = context =>
+            {
+                var logger = context.HttpContext.RequestServices.GetRequiredService<ILogger<Program>>();
+                logger.LogWarning("JWT Challenge triggered for path '{Path}': Error={Error}, Description={Description}",
+                    context.HttpContext.Request.Path, context.Error, context.ErrorDescription);
                 return Task.CompletedTask;
             }
         };
@@ -93,7 +145,7 @@ builder.Services.AddSwaggerGen(c =>
 
     c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
     {
-        Description = "JWT Authorization header using Bearer scheme (e.g. 'Bearer {token}')",
+        Description = "JWT Authorization header. You can enter **either** 'Bearer {token}' or just the raw token '{token}' directly.",
         Name = "Authorization",
         In = ParameterLocation.Header,
         Type = SecuritySchemeType.ApiKey,
@@ -116,10 +168,15 @@ builder.Services.AddSwaggerGen(c =>
     });
 });
 
-// Database Context (SQL Server)
-var connString = builder.Configuration.GetConnectionString("DefaultConnection") 
-    ?? builder.Configuration.GetConnectionString("NotificationGatewayDb")
-    ?? "Server=localhost;Database=NotificationGatewayDb;User Id=YOUR_SQL_USERNAME;Password=YOUR_SQL_PASSWORD;TrustServerCertificate=True;MultipleActiveResultSets=true";
+// Database Context (SQL Server) with robust empty/whitespace check (F-32)
+var connString = new[]
+{
+    builder.Configuration.GetConnectionString("DefaultConnection"),
+    builder.Configuration.GetConnectionString("NotificationGatewayDb"),
+    builder.Configuration["ConnectionStrings:DefaultConnection"],
+    builder.Configuration["ConnectionStrings:NotificationGatewayDb"]
+}.FirstOrDefault(s => !string.IsNullOrWhiteSpace(s))
+?? "Server=localhost;Database=NotificationGatewayDb;User Id=YOUR_SQL_USERNAME;Password=YOUR_SQL_PASSWORD;TrustServerCertificate=True;MultipleActiveResultSets=true";
 
 builder.Services.AddDbContext<NotificationGatewayDbContext>(opts =>
 {
@@ -150,7 +207,8 @@ builder.Services.AddScoped<IUserPreferenceRepository, UserPreferenceRepository>(
 builder.Services.AddScoped<IPayloadValidator, JsonSchemaPayloadValidator>();
 builder.Services.AddScoped<ITemplateRenderer, HandlebarsTemplateRenderer>();
 builder.Services.AddScoped<IPasswordHasher, Pbkdf2PasswordHasher>();
-builder.Services.AddScoped<IJwtTokenService, JwtTokenService>();
+builder.Services.AddScoped<IJwtTokenService>(sp =>
+    new JwtTokenService(sp.GetRequiredService<IConfiguration>(), jwtSecret));
 var encryptionKey = builder.Configuration["Security:EncryptionKey"];
 if (string.IsNullOrWhiteSpace(encryptionKey) || Convert.FromBase64String(encryptionKey).All(b => b == 0))
 {
@@ -161,13 +219,36 @@ if (string.IsNullOrWhiteSpace(encryptionKey) || Convert.FromBase64String(encrypt
 }
 builder.Services.AddSingleton<ICredentialEncryptor>(new AesCredentialEncryptor(encryptionKey));
 
-// HTTP Client for providers & webhooks
+// HTTP Client for providers & webhooks (with SSRF-safe SocketsHttpHandler: no auto-redirect + DNS IP pinning)
 builder.Services.AddHttpClient();
-builder.Services.AddHttpClient<SmsNotificationProvider>();
-builder.Services.AddHttpClient<WebhookNotificationProvider>();
-builder.Services.AddHttpClient<WhatsAppNotificationProvider>();
-builder.Services.AddHttpClient<PushNotificationProvider>();
-builder.Services.AddHttpClient<VoiceNotificationProvider>();
+builder.Services.AddHttpClient<SmsNotificationProvider>(c =>
+{
+    c.Timeout = TimeSpan.FromSeconds(15);
+    c.MaxResponseContentBufferSize = 1_048_576;
+});
+builder.Services.AddHttpClient<WebhookNotificationProvider>(c =>
+{
+    c.Timeout = TimeSpan.FromSeconds(15);
+    c.MaxResponseContentBufferSize = 1_048_576;
+}).ConfigurePrimaryHttpMessageHandler(() =>
+    OutboundUrlValidator.CreateSafeSocketsHttpHandler(allowLocalTestDestination: builder.Environment.IsDevelopment()));
+builder.Services.AddHttpClient<WhatsAppNotificationProvider>(c =>
+{
+    c.Timeout = TimeSpan.FromSeconds(15);
+    c.MaxResponseContentBufferSize = 1_048_576;
+});
+builder.Services.AddHttpClient<PushNotificationProvider>(c =>
+{
+    c.Timeout = TimeSpan.FromSeconds(15);
+    c.MaxResponseContentBufferSize = 1_048_576;
+}).ConfigurePrimaryHttpMessageHandler(() =>
+    OutboundUrlValidator.CreateSafeSocketsHttpHandler(allowLocalTestDestination: false));
+builder.Services.AddHttpClient<VoiceNotificationProvider>(c =>
+{
+    c.Timeout = TimeSpan.FromSeconds(15);
+    c.MaxResponseContentBufferSize = 1_048_576;
+}).ConfigurePrimaryHttpMessageHandler(() =>
+    OutboundUrlValidator.CreateSafeSocketsHttpHandler(allowLocalTestDestination: false));
 
 // Providers & Resolver
 builder.Services.AddScoped<INotificationProvider, InAppProvider>();
@@ -176,26 +257,33 @@ builder.Services.AddScoped<INotificationProvider, SignalRNotificationProvider>()
 builder.Services.AddScoped<INotificationProvider>(sp =>
     new PushNotificationProvider(
         sp.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(PushNotificationProvider)),
-        sp.GetRequiredService<ILogger<PushNotificationProvider>>()));
+        sp.GetRequiredService<ILogger<PushNotificationProvider>>(),
+        sp.GetRequiredService<IConfiguration>(),
+        sp.GetRequiredService<IHostEnvironment>()));
 builder.Services.AddScoped<INotificationProvider>(sp =>
     new VoiceNotificationProvider(
         sp.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(VoiceNotificationProvider)),
-        sp.GetRequiredService<ILogger<VoiceNotificationProvider>>()));
+        sp.GetRequiredService<ILogger<VoiceNotificationProvider>>(),
+        sp.GetRequiredService<IConfiguration>(),
+        sp.GetRequiredService<IHostEnvironment>()));
 // SMS, WhatsApp, Webhook use typed HttpClient — register via factory so DI injects the typed client
 builder.Services.AddScoped<INotificationProvider>(sp =>
     new SmsNotificationProvider(
         sp.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(SmsNotificationProvider)),
         sp.GetRequiredService<IConfiguration>(),
-        sp.GetRequiredService<ILogger<SmsNotificationProvider>>()));
+        sp.GetRequiredService<ILogger<SmsNotificationProvider>>(),
+        sp.GetRequiredService<IHostEnvironment>()));
 builder.Services.AddScoped<INotificationProvider>(sp =>
     new WhatsAppNotificationProvider(
         sp.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(WhatsAppNotificationProvider)),
         sp.GetRequiredService<IConfiguration>(),
-        sp.GetRequiredService<ILogger<WhatsAppNotificationProvider>>()));
+        sp.GetRequiredService<ILogger<WhatsAppNotificationProvider>>(),
+        sp.GetRequiredService<IHostEnvironment>()));
 builder.Services.AddScoped<INotificationProvider>(sp =>
     new WebhookNotificationProvider(
         sp.GetRequiredService<IHttpClientFactory>().CreateClient(nameof(WebhookNotificationProvider)),
-        sp.GetRequiredService<ILogger<WebhookNotificationProvider>>()));
+        sp.GetRequiredService<ILogger<WebhookNotificationProvider>>(),
+        sp.GetRequiredService<IHostEnvironment>()));
 builder.Services.AddScoped<ProviderResolver>();
 builder.Services.AddScoped<IProviderResolver>(sp => sp.GetRequiredService<ProviderResolver>());
 
@@ -214,6 +302,9 @@ builder.Services.AddHangfire(cfg =>
 
     if (useMemory || isPlaceholderConfigured)
     {
+        if (!builder.Environment.IsDevelopment() && !useMemory && !isPlaceholderConfigured)
+            throw new InvalidOperationException("Hangfire SQL storage must be configured in Production; silent in-memory fallback is forbidden.");
+
         cfg.UseMemoryStorage();
     }
     else
@@ -229,8 +320,11 @@ builder.Services.AddHangfire(cfg =>
                 DisableGlobalLocks = true
             });
         }
-        catch
+        catch (Exception ex)
         {
+            if (!builder.Environment.IsDevelopment())
+                throw new InvalidOperationException("Failed to initialize Hangfire SQL Server storage in Production.", ex);
+
             cfg.UseMemoryStorage();
         }
     }
@@ -285,9 +379,20 @@ using (var scope = app.Services.CreateScope())
                 app.Logger.LogInformation("Default Tenant ({TenantId}) and ApplicationClient ({AppId}) seeded successfully.", defaultTenantId, defaultAppId);
             }
 
-            // Remove any legacy seeded tenant-wide default provider configurations (UserId IS NULL)
-            // so every user manages their own dynamic settings without pre-filled defaults.
-            db.Database.ExecuteSqlRaw("DELETE FROM TenantProviderConfigurations WHERE UserId IS NULL;");
+            // Do NOT delete tenant-wide provider configurations on startup (F-01 fix).
+
+            // Seed initial Administrator account if no admin exists (F-22)
+            var bootstrapAdminEmail = builder.Configuration["Admin:BootstrapEmail"] ?? (app.Environment.IsDevelopment() ? "admin@gateway.local" : null);
+            var bootstrapAdminPassword = builder.Configuration["Admin:BootstrapPassword"] ?? (app.Environment.IsDevelopment() ? "Admin@Dev2026!" : null);
+            if (!string.IsNullOrWhiteSpace(bootstrapAdminEmail) && !string.IsNullOrWhiteSpace(bootstrapAdminPassword) && !db.Users.Any(u => u.Role == "Admin"))
+            {
+                var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher>();
+                var adminUser = NotificationGateway.Domain.Entities.User.Create(
+                    defaultTenantId, defaultAppId, bootstrapAdminEmail, hasher.HashPassword(bootstrapAdminPassword), "System Administrator", "Admin");
+                db.Users.Add(adminUser);
+                db.SaveChanges();
+                app.Logger.LogInformation("Bootstrap Administrator account ({Email}) seeded successfully.", bootstrapAdminEmail);
+            }
 
             // Seed default NotificationType "ORDER_SHIPPED" and channel-specific active templates
             var defaultNotifType = db.NotificationTypeDefinitions.FirstOrDefault(t => t.TenantId == defaultTenantId && t.Code == "ORDER_SHIPPED");
@@ -399,6 +504,7 @@ app.UseSwaggerUI(c =>
 });
 
 app.UseRouting();
+app.UseRateLimiter();
 
 // Middleware order: Authentication -> TenantResolution -> Authorization
 app.UseAuthentication();

@@ -56,17 +56,36 @@ public class NotificationsController(
             request.ScheduledAt,
             userId);
 
-        var result = await mediator.Send(command, ct);
-        if (result.IsDuplicate)
-            return Ok(result);
+        try
+        {
+            var result = await mediator.Send(command, ct);
+            if (result.IsDuplicate)
+                return Ok(result);
 
-        return Accepted(result.StatusUrl, result);
+            return Accepted(result.StatusUrl, result);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+    }
+
+    private (Guid? UserId, bool IsPrivileged) GetCallerScope()
+    {
+        var isPrivileged = context.IsSystemAdministrator || context.IsApiKeyAuthenticated;
+        Guid? userId = Guid.TryParse(context.ClientId, out var uid) ? uid : null;
+        return (userId, isPrivileged);
     }
 
     [HttpGet("{id:guid}")]
     public async Task<IActionResult> GetById(Guid id, CancellationToken ct)
     {
-        var result = await mediator.Send(new GetNotificationQuery(context.TenantId, context.ApplicationId, id), ct);
+        var (userId, isPrivileged) = GetCallerScope();
+        var result = await mediator.Send(new GetNotificationQuery(context.TenantId, context.ApplicationId, id, userId, isPrivileged), ct);
         if (result is null) return NotFound();
         return Ok(result);
     }
@@ -74,7 +93,8 @@ public class NotificationsController(
     [HttpPost("{id:guid}/cancel")]
     public async Task<IActionResult> Cancel(Guid id, CancellationToken ct)
     {
-        var success = await mediator.Send(new CancelNotificationCommand(context.TenantId, context.ApplicationId, id), ct);
+        var (userId, isPrivileged) = GetCallerScope();
+        var success = await mediator.Send(new CancelNotificationCommand(context.TenantId, context.ApplicationId, id, userId, isPrivileged), ct);
         if (!success) return NotFound();
         return Ok(new { message = "Notification cancellation requested." });
     }
@@ -109,8 +129,9 @@ public class NotificationsController(
     [HttpGet("{id:guid}/deliveries")]
     public async Task<IActionResult> GetDeliveries(Guid id, CancellationToken ct)
     {
-        // Enforce application-level isolation: verify parent notification belongs to this ApplicationId
-        var parent = await mediator.Send(new GetNotificationQuery(context.TenantId, context.ApplicationId, id), ct);
+        // Enforce application-level and owner-level isolation
+        var (userId, isPrivileged) = GetCallerScope();
+        var parent = await mediator.Send(new GetNotificationQuery(context.TenantId, context.ApplicationId, id, userId, isPrivileged), ct);
         if (parent is null) return NotFound();
 
         var deliveries = await deliveryRepo.GetByNotificationAsync(context.TenantId, id, ct);

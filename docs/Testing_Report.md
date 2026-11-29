@@ -7,11 +7,11 @@
   dotnet test NotificationGateway.Tests/NotificationGateway.Tests.csproj --configuration Release --no-restore --logger "console;verbosity=normal"
   ```
 - **Latest Observed Result (2026-11-29)**:
-  - **Total**: 36
-  - **Passed**: 36
+  - **Total**: 53
+  - **Passed**: 53
   - **Failed**: 0
   - **Skipped**: 0
-  - **Duration**: 2.87s
+  - **Duration**: 4.38s
 
 ---
 
@@ -53,3 +53,21 @@
 | `CrossApplicationAccess_ReturnsNotFound_WithinSameTenant` | Blocks cross-application `GetById` for types, templates, and provider configs (`NG-07`) |
 | `TenantMiddleware_RejectsJwtMissingTenantClaims_With401` | Fail-closed `401` when JWT lacks `tenant_id` / `app_id` (`NG-08`) |
 | `OutboxProcessor_IsIdempotent_WhenRunTwiceBeforeMarkedProcessed` | Prevents duplicate deliveries on outbox rerun (`NG-09`) |
+
+### D. Regression Tests V2 (`NotificationGateway.Tests/Regression/RegressionTestsV2.cs` — 17 cases)
+| Test | Area Verified | Scenario |
+|---|---|---|
+| `R01_StartupDoesNotDeleteTenantWideConfigurations` | Data Loss Protection | Multiple tenant-wide configurations remain untouched across startups |
+| `R02_CustomerCannotReadAnotherCustomerNotification` | IDOR / Read Isolation | Customer token cannot read another user's notification |
+| `R03_CustomerCannotCancelAnotherCustomerNotification` | IDOR / Cancellation | Customer token cannot cancel another user's notification |
+| `R05_CustomerCannotUpdateAnotherCustomerPreferences` | IDOR / User Preference | Customer token cannot alter another external user's preferences (`403`) |
+| `R06_ProviderResolver_NeverSelectsAnotherUsersConfig` | Credential Isolation | ProviderResolver never leaks another user's provider configuration |
+| `R08_R10_OutboundUrlValidator_BlocksPrivateAndHttp` (4 rows) | SSRF Defense | Blocks loopback, metadata, RFC1918, and non-HTTPS across Webhook/Push/Voice |
+| `R11_R12_R13_WebhookHmac_TamperedHeadersFailVerification` | Replay & Header Tampering | Tampered timestamp or event ID headers fail HMAC verification |
+| `R14_R15_WebhookHistory_IsTenantIsolated` | Cross-Tenant Webhooks | Received webhook queue and clear actions are scoped strictly by tenant |
+| `R19_DeliveryDispatcher_UpdatesParentNotificationStatus` | Status Lifecycle | Completion of delivery attempt updates parent notification to `Sent` |
+| `R21_CancelNotification_CancelsPendingDeliveries` | Cancellation Propagation | Cancelling a notification cascades to mark pending/retrying deliveries `Cancelled` |
+| `R22_SubmitDisallowedChannel_ThrowsArgumentException` | Policy Enforcement | Submitting channel not listed in `AllowedChannels` is rejected (`400`) |
+| `R23_MissingCredentialsInProduction_FailsSend` | Truthful Delivery | Missing provider credentials return `InvalidCredentials`, not simulated success |
+| `R29_DeleteNotificationType_PersistsChanges` | Entity Persistence | Deleting a notification type persists to database via `IUnitOfWork` |
+| `R32_ExactPriorityRule_BeatsWildcardPriorityRule` | Routing Priority | Exact priority routing rules take precedence over wildcard rules |

@@ -1,4 +1,5 @@
 using FluentAssertions;
+using Microsoft.Extensions.Configuration;
 using NotificationGateway.Application.Abstractions;
 using NotificationGateway.Infrastructure.Security;
 using NotificationGateway.Infrastructure.Services;
@@ -90,7 +91,7 @@ public class PasswordHasherTests
         var hash = _hasher.HashPassword(rawPassword);
 
         hash.Should().NotBeNullOrWhiteSpace();
-        hash.Should().Contain("."); // Salt and hash separator
+        hash.Should().Match(h => h.Contains('.') || h.StartsWith("v2$")); // Salt and hash separator
 
         var isValid = _hasher.VerifyPassword(rawPassword, hash);
         isValid.Should().BeTrue();
@@ -124,8 +125,10 @@ public class MultiProviderTests
     public async Task SmsProvider_SimulatedSend_ReturnsSuccessAndId()
     {
         var loggerMock = new Microsoft.Extensions.Logging.Abstractions.NullLogger<NotificationGateway.Infrastructure.Providers.Sms.SmsNotificationProvider>();
-        var emptyConfig = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
-        var provider = new NotificationGateway.Infrastructure.Providers.Sms.SmsNotificationProvider(new HttpClient(), emptyConfig, loggerMock);
+        var simConfig = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Providers:AllowSimulation"] = "true" })
+            .Build();
+        var provider = new NotificationGateway.Infrastructure.Providers.Sms.SmsNotificationProvider(new HttpClient(), simConfig, loggerMock);
         var config = NotificationGateway.Domain.Entities.TenantProviderConfiguration.Create(
             Guid.NewGuid(), Guid.NewGuid(), "SMS", NotificationGateway.Domain.Enums.NotificationChannel.Sms, "{}");
 
@@ -137,6 +140,7 @@ public class MultiProviderTests
         var result = await provider.SendAsync(notif, config, CancellationToken.None);
 
         result.IsSuccess.Should().BeTrue();
+        result.IsSimulated.Should().BeTrue();
         result.ProviderMessageId.Should().StartWith("SM");
     }
 
@@ -144,9 +148,10 @@ public class MultiProviderTests
     public async Task WhatsAppProvider_SimulatedSend_ReturnsSuccessAndWamid()
     {
         var loggerMock = new Microsoft.Extensions.Logging.Abstractions.NullLogger<NotificationGateway.Infrastructure.Providers.WhatsApp.WhatsAppNotificationProvider>();
-        // Pass a no-op IConfiguration so the provider falls into simulation mode (no real credentials)
-        var emptyConfig = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
-        var provider = new NotificationGateway.Infrastructure.Providers.WhatsApp.WhatsAppNotificationProvider(new HttpClient(), emptyConfig, loggerMock);
+        var simConfig = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Providers:AllowSimulation"] = "true" })
+            .Build();
+        var provider = new NotificationGateway.Infrastructure.Providers.WhatsApp.WhatsAppNotificationProvider(new HttpClient(), simConfig, loggerMock);
         var config = NotificationGateway.Domain.Entities.TenantProviderConfiguration.Create(
             Guid.NewGuid(), Guid.NewGuid(), "WHATSAPP", NotificationGateway.Domain.Enums.NotificationChannel.WhatsApp, "{}");
 
@@ -158,6 +163,7 @@ public class MultiProviderTests
         var result = await provider.SendAsync(notif, config, CancellationToken.None);
 
         result.IsSuccess.Should().BeTrue();
+        result.IsSimulated.Should().BeTrue();
         result.ProviderMessageId.Should().StartWith("wamid.");
     }
 

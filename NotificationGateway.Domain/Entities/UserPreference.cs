@@ -41,5 +41,11 @@ public class UserPreference
         UpdatedAt = DateTime.UtcNow;
     }
 
+    public void SetPreferredLanguage(string? language)
+    {
+        PreferredLanguage = string.IsNullOrWhiteSpace(language) ? null : language.Trim();
+        UpdatedAt = DateTime.UtcNow;
+    }
+
     public void DisableQuietHours() { QuietHoursEnabled = false; UpdatedAt = DateTime.UtcNow; }
 }

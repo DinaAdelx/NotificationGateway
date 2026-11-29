@@ -17,7 +17,8 @@ public class NotificationTypesController(
     IMediator mediator,
     NotificationContext context,
     INotificationTypeRepository repo,
-    IPayloadValidator validator) : ControllerBase
+    IPayloadValidator validator,
+    IUnitOfWork? uow = null) : ControllerBase
 {
     public record RegisterTypeRequest(
         string Code,
@@ -77,6 +78,8 @@ public class NotificationTypesController(
     public async Task<IActionResult> Delete(Guid id, CancellationToken ct)
     {
         await repo.DeleteAsync(context.TenantId, context.ApplicationId, id, ct);
+        if (uow is not null)
+            await uow.SaveChangesAsync(ct);
         return NoContent();
     }
 }

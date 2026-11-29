@@ -161,7 +161,7 @@ public class GatewayLifecycleTests
         var resolverMock = new Mock<IProviderResolver>();
         resolverMock.Setup(r => r.ResolveAsync(tenantId, appId, NotificationChannel.Email, notifType.Id, NotificationPriority.High, It.IsAny<CancellationToken>(), null))
             .ReturnsAsync(primaryCfg);
-        resolverMock.Setup(r => r.ResolveFallbacksAsync(tenantId, appId, NotificationChannel.Email, "PRIMARY_SMTP", It.IsAny<CancellationToken>()))
+        resolverMock.Setup(r => r.ResolveFallbacksAsync(tenantId, appId, NotificationChannel.Email, "PRIMARY_SMTP", It.IsAny<CancellationToken>(), It.IsAny<Guid?>(), It.IsAny<Guid?>()))
             .ReturnsAsync(new[] { fallbackCfg });
         resolverMock.Setup(r => r.GetProvider("PRIMARY_SMTP")).Returns(primaryMock.Object);
         resolverMock.Setup(r => r.GetProvider("BACKUP_SMTP")).Returns(fallbackMock.Object);
@@ -222,7 +222,7 @@ public class GatewayLifecycleTests
         var resolverMock = new Mock<IProviderResolver>();
         resolverMock.Setup(r => r.ResolveAsync(tenantId, appId, NotificationChannel.Sms, notifType.Id, NotificationPriority.High, It.IsAny<CancellationToken>(), null))
             .ReturnsAsync(cfg);
-        resolverMock.Setup(r => r.ResolveFallbacksAsync(tenantId, appId, NotificationChannel.Sms, "SMS", It.IsAny<CancellationToken>()))
+        resolverMock.Setup(r => r.ResolveFallbacksAsync(tenantId, appId, NotificationChannel.Sms, "SMS", It.IsAny<CancellationToken>(), It.IsAny<Guid?>(), It.IsAny<Guid?>()))
             .ReturnsAsync(Array.Empty<TenantProviderConfiguration>());
         resolverMock.Setup(r => r.GetProvider("SMS")).Returns(smsMock.Object);
 

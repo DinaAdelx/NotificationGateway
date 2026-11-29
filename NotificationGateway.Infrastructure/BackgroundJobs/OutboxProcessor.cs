@@ -39,7 +39,15 @@ public class OutboxProcessor(
                 var notification = await notifRepo.GetByIdAsync(entry.TenantId, entry.NotificationId, ct);
                 if (notification is null) { await outboxRepo.MarkProcessedAsync(entry.Id, ct); continue; }
 
-                // Enforce UserPreference opt-out, preferred channels & quiet hours
+                // F-13: Do not create or dispatch deliveries if notification was already cancelled
+                if (notification.Status == NotificationStatus.Cancelled)
+                {
+                    await outboxRepo.MarkProcessedAsync(entry.Id, ct);
+                    await uow.SaveChangesAsync(ct);
+                    continue;
+                }
+
+                // Enforce UserPreference opt-out, preferred language, preferred channels & quiet hours
                 var extUserId = payload.Recipient?.ExternalUserId;
                 var pref = !string.IsNullOrWhiteSpace(extUserId)
                     ? await preferenceRepo.GetByExternalUserIdAsync(entry.TenantId, notification.ApplicationId, extUserId, ct)
@@ -49,37 +57,47 @@ public class OutboxProcessor(
                 {
                     logger.LogInformation("Notification {NotificationId} skipped: user {User} disabled type {Type}",
                         notification.Id, extUserId, notification.NotificationTypeCode);
+                    notification.Cancel();
+                    await notifRepo.UpdateAsync(notification, ct);
                     await outboxRepo.MarkProcessedAsync(entry.Id, ct);
                     await uow.SaveChangesAsync(ct);
                     continue;
                 }
 
-                // Determine dispatch delay (ScheduledAt or QuietHours)
-                TimeSpan? dispatchDelay = null;
-                if (notification.ScheduledAt.HasValue && notification.ScheduledAt.Value > DateTime.UtcNow)
+                // F-26: Apply user's preferred language if configured
+                if (pref is not null && !string.IsNullOrWhiteSpace(pref.PreferredLanguage))
                 {
-                    dispatchDelay = notification.ScheduledAt.Value - DateTime.UtcNow;
+                    notification.SetLanguage(pref.PreferredLanguage);
+                    await notifRepo.UpdateAsync(notification, ct);
                 }
-                else if (pref is not null && pref.QuietHoursEnabled && pref.QuietHoursStart.HasValue && pref.QuietHoursEnd.HasValue
-                         && notification.Priority != NotificationPriority.Critical)
+
+                // F-27: Treat ScheduledAt and QuietHours as two combined constraints
+                var targetUtc = (notification.ScheduledAt.HasValue && notification.ScheduledAt.Value > DateTime.UtcNow)
+                    ? notification.ScheduledAt.Value
+                    : DateTime.UtcNow;
+
+                if (pref is not null && pref.QuietHoursEnabled && pref.QuietHoursStart.HasValue && pref.QuietHoursEnd.HasValue
+                    && notification.Priority != NotificationPriority.Critical)
                 {
                     var tz = ResolveTimeZone(pref.QuietHoursTimezone);
-                    var localNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, tz);
-                    var localTime = TimeOnly.FromDateTime(localNow);
+                    var localTarget = TimeZoneInfo.ConvertTimeFromUtc(targetUtc, tz);
+                    var localTime = TimeOnly.FromDateTime(localTarget);
 
                     if (IsInQuietHours(localTime, pref.QuietHoursStart.Value, pref.QuietHoursEnd.Value))
                     {
-                        var localEnd = localNow.Date.Add(pref.QuietHoursEnd.Value.ToTimeSpan());
-                        if (localEnd <= localNow) localEnd = localEnd.AddDays(1);
-                        var utcEnd = TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(localEnd, DateTimeKind.Unspecified), tz);
-                        dispatchDelay = utcEnd - DateTime.UtcNow;
+                        var localEnd = localTarget.Date.Add(pref.QuietHoursEnd.Value.ToTimeSpan());
+                        if (localEnd <= localTarget) localEnd = localEnd.AddDays(1);
+                        targetUtc = TimeZoneInfo.ConvertTimeToUtc(DateTime.SpecifyKind(localEnd, DateTimeKind.Unspecified), tz);
                     }
                 }
 
+                TimeSpan? dispatchDelay = targetUtc > DateTime.UtcNow ? targetUtc - DateTime.UtcNow : null;
+
                 // Deduplicate against already-created deliveries for this notification (idempotent outbox recovery)
                 var existingDeliveries = await deliveryRepo.GetByNotificationAsync(entry.TenantId, entry.NotificationId, ct);
+                var anyQueued = false;
 
-                foreach (var channel in payload.Channels)
+                foreach (var channel in payload.Channels.Distinct())
                 {
                     if (pref is not null && pref.PreferredChannels.Count > 0 && !pref.PreferredChannels.Contains(channel))
                     {
@@ -102,18 +120,27 @@ public class OutboxProcessor(
 
                     if (string.IsNullOrWhiteSpace(recipientAddress)) continue;
 
-                    if (existingDeliveries.Any(d => d.Channel == channel && d.RecipientAddress == recipientAddress))
+                    var existingDelivery = existingDeliveries.FirstOrDefault(d => d.Channel == channel && d.RecipientAddress == recipientAddress);
+                    Domain.Entities.NotificationDelivery delivery;
+                    if (existingDelivery is not null)
                     {
-                        logger.LogInformation("Skipping duplicate delivery for Notification {NotifId}, Channel {Channel}", entry.NotificationId, channel);
-                        continue;
+                        // F-11: If a prior run crashed after saving Pending delivery but before Hangfire enqueue, recover it now
+                        if (existingDelivery.Status != DeliveryStatus.Pending)
+                        {
+                            logger.LogInformation("Skipping duplicate delivery for Notification {NotifId}, Channel {Channel}", entry.NotificationId, channel);
+                            continue;
+                        }
+                        delivery = existingDelivery;
                     }
+                    else
+                    {
+                        delivery = Domain.Entities.NotificationDelivery.Create(
+                            entry.TenantId, entry.NotificationId, channel,
+                            recipientAddress, payload.Recipient?.ExternalUserId);
 
-                    var delivery = Domain.Entities.NotificationDelivery.Create(
-                        entry.TenantId, entry.NotificationId, channel,
-                        recipientAddress, payload.Recipient?.ExternalUserId);
-
-                    await deliveryRepo.AddAsync(delivery, ct);
-                    await uow.SaveChangesAsync(ct);
+                        await deliveryRepo.AddAsync(delivery, ct);
+                        await uow.SaveChangesAsync(ct);
+                    }
 
                     if (dispatchDelay.HasValue && dispatchDelay.Value > TimeSpan.Zero)
                     {
@@ -128,7 +155,18 @@ public class OutboxProcessor(
                     {
                         jobClient.Enqueue<DeliveryDispatcher>(
                             d => d.DispatchDeliveryAsync(entry.TenantId, delivery.Id, CancellationToken.None));
+                        delivery.MarkDispatchQueued();
+                        await deliveryRepo.UpdateAsync(delivery, ct);
+                        await uow.SaveChangesAsync(ct);
                     }
+
+                    anyQueued = true;
+                }
+
+                if (anyQueued && notification.Status == NotificationStatus.Accepted)
+                {
+                    notification.MarkQueued();
+                    await notifRepo.UpdateAsync(notification, ct);
                 }
 
                 await outboxRepo.MarkProcessedAsync(entry.Id, ct);
@@ -141,6 +179,25 @@ public class OutboxProcessor(
                 await uow.SaveChangesAsync(ct);
             }
         }
+
+        // F-11: Recover any orphaned Pending deliveries whose Hangfire enqueue failed after DB save
+        await RecoverOrphanedPendingDeliveriesAsync(ct);
+    }
+
+    public async Task RecoverOrphanedPendingDeliveriesAsync(CancellationToken ct = default)
+    {
+        var orphaned = await deliveryRepo.GetPendingForRetryAsync(50, ct);
+        foreach (var d in orphaned)
+        {
+            if (d.Status != DeliveryStatus.Pending) continue;
+
+            jobClient.Enqueue<DeliveryDispatcher>(
+                x => x.DispatchDeliveryAsync(d.TenantId, d.Id, CancellationToken.None));
+            d.MarkDispatchQueued();
+            await deliveryRepo.UpdateAsync(d, ct);
+        }
+        if (orphaned.Any(d => d.Status == DeliveryStatus.DispatchQueued))
+            await uow.SaveChangesAsync(ct);
     }
 
     private static TimeZoneInfo ResolveTimeZone(string? tzId)

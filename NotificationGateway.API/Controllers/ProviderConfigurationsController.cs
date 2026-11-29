@@ -36,18 +36,41 @@ public class ProviderConfigurationsController(
         bool IsPrimary = true,
         int Priority = 1);
 
+    public record ProviderConfigSummaryDto(
+        Guid Id,
+        Guid TenantId,
+        Guid ApplicationId,
+        Guid? UserId,
+        string ProviderCode,
+        string Channel,
+        bool IsEnabled,
+        bool IsPrimary,
+        int Priority,
+        DateTime CreatedAt,
+        DateTime? UpdatedAt,
+        bool RequiresReconfiguration = false);
+
+    private static ProviderConfigSummaryDto ToSummary(TenantProviderConfiguration c, bool requiresReconfig = false) => new(
+        c.Id, c.TenantId, c.ApplicationId, c.UserId,
+        c.ProviderCode, c.Channel.ToString(), c.IsEnabled, c.IsPrimary,
+        c.Priority, c.CreatedAt, c.UpdatedAt, requiresReconfig);
+
     private Guid? CurrentUserId => Guid.TryParse(context.ClientId, out var uid) ? uid : null;
 
     [HttpGet]
     public async Task<IActionResult> GetAll([FromQuery] NotificationChannel? channel, CancellationToken ct)
     {
+        var userId = CurrentUserId;
         if (channel.HasValue)
         {
             var configs = await repo.GetEnabledByChannelAsync(context.TenantId, context.ApplicationId, channel.Value, ct);
-            return Ok(configs);
+            var filtered = context.IsSystemAdministrator
+                ? configs
+                : (userId.HasValue ? configs.Where(c => c.UserId == userId.Value).ToList() : new List<TenantProviderConfiguration>());
+
+            return Ok(filtered.Select(c => ToSummary(c, HasLegacyOrUnreadableCredentials(c.EncryptedCredentials))));
         }
 
-        var userId = CurrentUserId;
         var userConfigs = userId.HasValue
             ? await db.TenantProviderConfigurations
                 .AsNoTracking()
@@ -69,6 +92,7 @@ public class ProviderConfigurationsController(
         var result = targetChannels.Select(target =>
         {
             var userRow = userConfigs.FirstOrDefault(c => c.Channel == target.Channel);
+            var (parsed, requiresReconfig) = DecryptOrParseWithStatus(userRow?.EncryptedCredentials, userRow?.ConfigurationJson);
             return new
             {
                 Id = userRow?.Id ?? Guid.Empty,
@@ -76,8 +100,9 @@ public class ProviderConfigurationsController(
                 Channel = target.Channel.ToString(),
                 IsEnabled = userRow?.IsEnabled ?? false,
                 IsPrimary = userRow?.IsPrimary ?? false,
-                IsConfigured = userRow is not null,
-                Configuration = DecryptOrParse(userRow?.EncryptedCredentials, userRow?.ConfigurationJson),
+                IsConfigured = userRow is not null && !requiresReconfig,
+                RequiresReconfiguration = requiresReconfig,
+                Configuration = parsed,
                 UpdatedAt = userRow?.UpdatedAt
             };
         });
@@ -90,13 +115,20 @@ public class ProviderConfigurationsController(
     {
         var config = await repo.GetByIdAsync(context.TenantId, context.ApplicationId, id, ct);
         if (config is null) return NotFound();
-        return Ok(config);
+
+        if (!context.IsSystemAdministrator && (!CurrentUserId.HasValue || config.UserId != CurrentUserId.Value))
+            return Forbid();
+
+        return Ok(ToSummary(config, HasLegacyOrUnreadableCredentials(config.EncryptedCredentials)));
     }
 
     [HttpPost]
     [Authorize(Roles = "Admin")]
     public async Task<IActionResult> Create([FromBody] CreateProviderConfigRequest request, CancellationToken ct)
     {
+        if (string.IsNullOrWhiteSpace(request.ProviderCode) || request.ProviderCode.Length > 50 || !Enum.IsDefined(request.Channel))
+            return BadRequest(new { message = "Valid ProviderCode and Channel are required." });
+
         var rawJson = request.Configuration.GetRawText();
         var encrypted = !string.IsNullOrWhiteSpace(request.EncryptedCredentials)
             ? request.EncryptedCredentials
@@ -114,18 +146,27 @@ public class ProviderConfigurationsController(
 
         await repo.AddAsync(config, ct);
         await uow.SaveChangesAsync(ct);
-        return CreatedAtAction(nameof(GetById), new { id = config.Id }, config);
+        return CreatedAtAction(nameof(GetById), new { id = config.Id }, ToSummary(config));
     }
 
     /// <summary>
     /// Creates or updates the authenticated user's own provider configuration for a channel.
-    /// Encrypts credentials at rest using AES-256-CBC (ICredentialEncryptor).
+    /// Encrypts credentials at rest using AES-256-GCM (ICredentialEncryptor).
     /// </summary>
     [HttpPut("upsert")]
     [HttpPost("upsert")]
     public async Task<IActionResult> Upsert([FromBody] UpsertProviderConfigRequest request, CancellationToken ct)
     {
+        if (context.IsApiKeyAuthenticated && !context.Permissions.Contains("provider-config:write-tenant"))
+            return Forbid();
+
         var userId = CurrentUserId;
+        if (!userId.HasValue && !context.IsSystemAdministrator)
+            return Forbid();
+
+        if (string.IsNullOrWhiteSpace(request.ProviderCode) || request.ProviderCode.Length > 50 || !Enum.IsDefined(request.Channel))
+            return BadRequest(new { message = "Valid ProviderCode and Channel are required." });
+
         var existing = await db.TenantProviderConfigurations
             .FirstOrDefaultAsync(c =>
                 c.TenantId == context.TenantId
@@ -189,26 +230,47 @@ public class ProviderConfigurationsController(
         return NoContent();
     }
 
-    private JsonElement? DecryptOrParse(string? encryptedCredentials, string? dbJson)
+    private bool HasLegacyOrUnreadableCredentials(string? encryptedCredentials)
+    {
+        if (string.IsNullOrWhiteSpace(encryptedCredentials)) return false;
+        if (!encryptedCredentials.StartsWith("v1:", StringComparison.Ordinal)) return true;
+        try { encryptor.Decrypt(encryptedCredentials); return false; }
+        catch { return true; }
+    }
+
+    private (JsonElement? Configuration, bool RequiresReconfiguration) DecryptOrParseWithStatus(string? encryptedCredentials, string? dbJson)
     {
         var jsonToParse = dbJson;
+        var requiresReconfig = false;
         if (!string.IsNullOrWhiteSpace(encryptedCredentials))
         {
-            try { jsonToParse = encryptor.Decrypt(encryptedCredentials); }
-            catch { /* fall back to dbJson */ }
+            if (!encryptedCredentials.StartsWith("v1:", StringComparison.Ordinal))
+            {
+                requiresReconfig = true;
+                jsonToParse = null;
+            }
+            else
+            {
+                try { jsonToParse = encryptor.Decrypt(encryptedCredentials); }
+                catch
+                {
+                    requiresReconfig = true;
+                    jsonToParse = null;
+                }
+            }
         }
 
         if (string.IsNullOrWhiteSpace(jsonToParse) || jsonToParse == "{}")
-            return null;
+            return (null, requiresReconfig);
 
         try
         {
             using var doc = JsonDocument.Parse(jsonToParse);
-            return doc.RootElement.Clone();
+            return (doc.RootElement.Clone(), requiresReconfig);
         }
         catch
         {
-            return null;
+            return (null, requiresReconfig);
         }
     }
 }

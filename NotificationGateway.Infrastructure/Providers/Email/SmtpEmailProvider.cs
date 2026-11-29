@@ -1,5 +1,6 @@
 using MailKit.Net.Smtp;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using MimeKit;
 using NotificationGateway.Application.Abstractions;
@@ -11,7 +12,8 @@ namespace NotificationGateway.Infrastructure.Providers.Email;
 
 public class SmtpEmailProvider(
     ILogger<SmtpEmailProvider> logger,
-    IConfiguration configuration) : INotificationProvider
+    IConfiguration configuration,
+    IHostEnvironment? env = null) : INotificationProvider
 {
     public string ProviderCode => "SMTP";
     public NotificationChannel Channel => NotificationChannel.Email;
@@ -24,20 +26,22 @@ public class SmtpEmailProvider(
     {
         try
         {
+            var allowSimulation = env == null || env.IsDevelopment() || configuration.GetValue<bool>("Providers:AllowSimulation");
             // Use only the saved DB provider config (no appsettings.json defaults)
             var smtpConfig = ParseDbConfig(configuration_.ConfigurationJson);
 
-            if (smtpConfig is null)
+            if (smtpConfig is null || IsSimulated(smtpConfig))
             {
-                logger.LogWarning("[Email] No SMTP config found. Simulating delivery to {Recipient}.", notification.RecipientAddress);
-                return new ProviderSendResult(true, $"sim_smtp-{Guid.NewGuid():N}", "simulated", false, FailureCategory.None, null, null);
-            }
+                if (!allowSimulation)
+                {
+                    logger.LogError("[Email] SMTP credentials missing or invalid in non-Development environment.");
+                    return new ProviderSendResult(false, null, "unconfigured", false,
+                        FailureCategory.InvalidCredentials, "PROVIDER_NOT_CONFIGURED",
+                        "SMTP provider credentials are not configured.");
+                }
 
-            // 2. Treat blank / placeholder passwords as simulation mode
-            if (IsSimulated(smtpConfig))
-            {
                 logger.LogInformation("[Email Simulation] Subject: {Subject} | To: {Recipient}", notification.Subject, notification.RecipientAddress);
-                return new ProviderSendResult(true, $"sim_smtp-{Guid.NewGuid():N}", "delivered (simulated)", false, FailureCategory.None, null, null);
+                return new ProviderSendResult(true, $"sim_smtp-{Guid.NewGuid():N}", "simulated", false, FailureCategory.None, null, null, IsSimulated: true);
             }
 
             // 3. Build & send via MailKit / Gmail SMTP

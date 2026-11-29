@@ -100,6 +100,44 @@ public class SecurityAndReliabilityTests
         act.Should().Throw<InvalidOperationException>();
     }
 
+    [Fact]
+    public void JwtTokenService_GeneratesValidAdminToken_WithRoleAndTenantClaims()
+    {
+        var secret = "DevOnly_ReplaceInProd_9f3c2a8b7d4e1f6a0c5b8e3d2a7f9c1e4b6d8a0f";
+        var cfg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Jwt:SecretKey"] = secret,
+            ["Jwt:Issuer"] = "NotificationGateway",
+            ["Jwt:Audience"] = "NotificationGatewayClients"
+        }).Build();
+
+        var svc = new JwtTokenService(cfg);
+        var tenantId = Guid.NewGuid();
+        var appId = Guid.NewGuid();
+        var admin = User.Create(tenantId, appId, "admin@test.local", "hash", "Admin", "Admin");
+
+        var token = svc.GenerateToken(admin);
+        token.Should().NotBeNullOrWhiteSpace();
+
+        var handler = new System.IdentityModel.Tokens.Jwt.JwtSecurityTokenHandler();
+        var principal = handler.ValidateToken(token, new Microsoft.IdentityModel.Tokens.TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidateAudience = true,
+            ValidateLifetime = true,
+            ValidateIssuerSigningKey = true,
+            ValidIssuer = "NotificationGateway",
+            ValidAudience = "NotificationGatewayClients",
+            IssuerSigningKey = new Microsoft.IdentityModel.Tokens.SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret)),
+            RoleClaimType = ClaimTypes.Role,
+            NameClaimType = ClaimTypes.NameIdentifier
+        }, out _);
+
+        principal.IsInRole("Admin").Should().BeTrue();
+        principal.FindFirst("tenant_id")?.Value.Should().Be(tenantId.ToString());
+        principal.FindFirst("app_id")?.Value.Should().Be(appId.ToString());
+    }
+
     // NG-04: SignalR Hub requires [Authorize] and never broadcasts to Clients.All
     [Fact]
     public async Task SignalR_RequiresAuth_AndNeverBroadcastsGlobally()
@@ -139,10 +177,11 @@ public class SecurityAndReliabilityTests
         webEnvMock.Setup(e => e.EnvironmentName).Returns(Environments.Development);
 
         var controller = new WebhooksController(cfg, webEnvMock.Object);
-        var body = "{\"hello\":\"world\"}";
-        var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
         var evtId = $"evt-{Guid.NewGuid():N}";
-        var validSig = WebhookNotificationProvider.ComputeHmacSha256(body, "test_secret_123");
+        var body = $"{{\"eventId\":\"{evtId}\",\"hello\":\"world\"}}";
+        var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+        var canonical = WebhookNotificationProvider.BuildCanonicalMessage(ts, evtId, "1", body);
+        var validSig = WebhookNotificationProvider.ComputeHmacSha256(canonical, "test_secret_123");
 
         // 1. Invalid signature -> 401
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };

@@ -18,7 +18,9 @@ public interface IProviderResolver
         Guid tenantId, Guid applicationId,
         NotificationChannel channel,
         string primaryProviderCode,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        Guid? notificationTypeId = null,
+        Guid? userId = null);
 
     INotificationProvider? GetProvider(string providerCode);
 }

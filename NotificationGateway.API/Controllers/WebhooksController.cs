@@ -4,12 +4,17 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using NotificationGateway.API.Authentication;
+using NotificationGateway.Infrastructure.Providers.Webhook;
 
 namespace NotificationGateway.API.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
-public class WebhooksController(IConfiguration configuration, IWebHostEnvironment env) : ControllerBase
+public class WebhooksController(
+    IConfiguration configuration,
+    IWebHostEnvironment env,
+    NotificationContext? context = null) : ControllerBase
 {
     private const int MaxStoredEvents = 100;
     private const int MaxReplayCacheSize = 500;
@@ -20,6 +25,8 @@ public class WebhooksController(IConfiguration configuration, IWebHostEnvironmen
 
     public record ReceivedWebhookEvent(
         string Id,
+        Guid TenantId,
+        Guid ApplicationId,
         string EventId,
         string? SignatureHeader,
         bool IsSignatureValid,
@@ -29,8 +36,8 @@ public class WebhooksController(IConfiguration configuration, IWebHostEnvironmen
         object? Payload);
 
     /// <summary>
-    /// Test webhook receiver (Development-only unless explicitly enabled) with strict HMAC-SHA256,
-    /// timestamp freshness, and replay-protection enforcement.
+    /// Test webhook receiver (Development-only unless explicitly enabled) with strict HMAC-SHA256
+    /// over canonical message (timestamp, eventId, attempt, body), timestamp freshness, and tenant-scoped replay protection.
     /// </summary>
     [HttpPost("receive-test")]
     [RequestSizeLimit(65_536)]
@@ -43,27 +50,38 @@ public class WebhooksController(IConfiguration configuration, IWebHostEnvironmen
         if (!env.IsDevelopment() && !configuration.GetValue<bool>("Webhooks:EnableTestReceiver"))
             return NotFound();
 
+        var secretKey = configuration["Webhooks:TestSecretKey"];
+        if (string.IsNullOrWhiteSpace(secretKey) && env.IsDevelopment())
+            secretKey = "whsec_development_secret_key_2026!";
+
+        if (string.IsNullOrWhiteSpace(secretKey) || secretKey.Length < 8)
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "Webhook test receiver secret is not configured." });
+
         using var reader = new StreamReader(Request.Body);
         var rawBody = await reader.ReadToEndAsync();
 
         if (string.IsNullOrWhiteSpace(rawBody))
             return BadRequest(new { error = "Request body is empty" });
 
-        // 1. Validate timestamp freshness (+/- 5 minutes)
-        if (!long.TryParse(timestampHeader, out var unixTs))
+        // 1. Validate timestamp freshness (+/- 5 minutes) and numeric range (F-07)
+        if (!long.TryParse(timestampHeader, out var unixTs) || unixTs < 0 || unixTs > 253402300799)
             return Unauthorized(new { error = "Missing or invalid X-Webhook-Timestamp header." });
 
         var msgTime = DateTimeOffset.FromUnixTimeSeconds(unixTs);
         if (Math.Abs((DateTimeOffset.UtcNow - msgTime).TotalSeconds) > ReplayTolerance.TotalSeconds)
             return Unauthorized(new { error = "Webhook timestamp outside replay tolerance window." });
 
-        // 2. Reject missing or invalid HMAC-SHA256 signature
-        var secretKey = configuration["Webhooks:TestSecretKey"] ?? "whsec_default_gateway_secret_2026!";
+        if (string.IsNullOrWhiteSpace(eventId))
+            return BadRequest(new { error = "Missing X-Event-ID header." });
+
+        // 2. Verify HMAC-SHA256 over canonical message binding timestamp, eventId, attempt, and body (F-07)
         if (string.IsNullOrWhiteSpace(signature))
             return Unauthorized(new { error = "Missing X-Hub-Signature-256 header." });
 
+        var attemptValue = string.IsNullOrWhiteSpace(attempt) ? "1" : attempt;
+        var canonical = WebhookNotificationProvider.BuildCanonicalMessage(timestampHeader!, eventId, attemptValue, rawBody);
         var expectedSignature = "sha256=" + Convert.ToHexString(
-            new HMACSHA256(Encoding.UTF8.GetBytes(secretKey)).ComputeHash(Encoding.UTF8.GetBytes(rawBody))
+            new HMACSHA256(Encoding.UTF8.GetBytes(secretKey)).ComputeHash(Encoding.UTF8.GetBytes(canonical))
         ).ToLowerInvariant();
 
         var sigBytes = Encoding.UTF8.GetBytes(signature);
@@ -71,11 +89,41 @@ public class WebhooksController(IConfiguration configuration, IWebHostEnvironmen
         if (sigBytes.Length != expBytes.Length || !CryptographicOperations.FixedTimeEquals(sigBytes, expBytes))
             return Unauthorized(new { error = "Invalid webhook signature." });
 
-        // 3. Replay protection on X-Event-ID
-        if (string.IsNullOrWhiteSpace(eventId))
-            return BadRequest(new { error = "Missing X-Event-ID header." });
+        // 3. Parse payload, verify body eventId matches header X-Event-ID, and extract tenantId (F-07, F-08)
+        JsonElement parsedPayload;
+        try
+        {
+            parsedPayload = JsonSerializer.Deserialize<JsonElement>(rawBody);
+        }
+        catch
+        {
+            return BadRequest(new { error = "Invalid JSON payload." });
+        }
 
-        if (!_seenEventIds.TryAdd(eventId, DateTime.UtcNow))
+        if (parsedPayload.ValueKind == JsonValueKind.Object
+            && parsedPayload.TryGetProperty("eventId", out var bodyEventIdProp)
+            && !string.Equals(bodyEventIdProp.GetString(), eventId, StringComparison.Ordinal))
+        {
+            return Unauthorized(new { error = "Body eventId does not match signed X-Event-ID header." });
+        }
+
+        var eventTenantId = context?.TenantId ?? Guid.Empty;
+        if (eventTenantId == Guid.Empty
+            && parsedPayload.ValueKind == JsonValueKind.Object
+            && parsedPayload.TryGetProperty("tenantId", out var tenantProp)
+            && Guid.TryParse(tenantProp.GetString(), out var bodyTenantId))
+        {
+            eventTenantId = bodyTenantId;
+        }
+        if (eventTenantId == Guid.Empty
+            && Request.Headers.TryGetValue("X-Tenant-Id", out var th)
+            && Guid.TryParse(th, out var headerTenantId))
+        {
+            eventTenantId = headerTenantId;
+        }
+
+        var replayKey = $"{eventTenantId}:{eventId}";
+        if (!_seenEventIds.TryAdd(replayKey, DateTime.UtcNow))
             return Conflict(new { error = "Duplicate webhook event ID (replay rejected)." });
 
         if (_seenEventIds.Count > MaxReplayCacheSize)
@@ -87,17 +135,15 @@ public class WebhooksController(IConfiguration configuration, IWebHostEnvironmen
             }
         }
 
-        object? parsedPayload;
-        try { parsedPayload = JsonSerializer.Deserialize<JsonElement>(rawBody); }
-        catch { parsedPayload = rawBody; }
-
         var entry = new ReceivedWebhookEvent(
             Id: Guid.NewGuid().ToString("N"),
+            TenantId: eventTenantId,
+            ApplicationId: context?.ApplicationId ?? Guid.Empty,
             EventId: eventId,
             SignatureHeader: signature,
             IsSignatureValid: true,
             TimestampHeader: timestampHeader,
-            Attempt: attempt ?? "1",
+            Attempt: attemptValue,
             ReceivedAt: DateTime.UtcNow,
             Payload: parsedPayload);
 
@@ -119,7 +165,9 @@ public class WebhooksController(IConfiguration configuration, IWebHostEnvironmen
     public IActionResult GetReceivedWebhooks([FromQuery] int limit = 50)
     {
         var safeLimit = Math.Clamp(limit, 1, MaxStoredEvents);
+        var currentTenantId = context?.TenantId ?? Guid.Empty;
         var items = _receivedEvents
+            .Where(e => e.TenantId == currentTenantId)
             .OrderByDescending(e => e.ReceivedAt)
             .Take(safeLimit)
             .ToList();
@@ -131,8 +179,17 @@ public class WebhooksController(IConfiguration configuration, IWebHostEnvironmen
     [Authorize(Roles = "Admin")]
     public IActionResult ClearReceivedWebhooks()
     {
-        while (_receivedEvents.TryDequeue(out _)) { }
-        _seenEventIds.Clear();
-        return Ok(new { message = "Received webhook history cleared." });
+        // Only clear events belonging to the authenticated tenant; keep replay protection intact (F-07, F-08)
+        var currentTenantId = context?.TenantId ?? Guid.Empty;
+        var remaining = new List<ReceivedWebhookEvent>();
+        while (_receivedEvents.TryDequeue(out var ev))
+        {
+            if (ev.TenantId != currentTenantId)
+                remaining.Add(ev);
+        }
+        foreach (var ev in remaining)
+            _receivedEvents.Enqueue(ev);
+
+        return Ok(new { message = "Received webhook history cleared for current tenant." });
     }
 }

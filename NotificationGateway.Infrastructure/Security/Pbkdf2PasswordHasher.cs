@@ -6,6 +6,9 @@ namespace NotificationGateway.Infrastructure.Security;
 
 public class Pbkdf2PasswordHasher : IPasswordHasher
 {
+    private const int CurrentIterations = 600_000;
+    private const int LegacyIterations = 100_000;
+
     public string HashPassword(string password)
     {
         byte[] salt = RandomNumberGenerator.GetBytes(128 / 8);
@@ -13,29 +16,44 @@ public class Pbkdf2PasswordHasher : IPasswordHasher
             password: password,
             salt: salt,
             prf: KeyDerivationPrf.HMACSHA256,
-            iterationCount: 100000,
+            iterationCount: CurrentIterations,
             numBytesRequested: 256 / 8));
 
-        return $"{Convert.ToBase64String(salt)}.{hashed}";
+        return $"v2${CurrentIterations}${Convert.ToBase64String(salt)}${hashed}";
     }
 
     public bool VerifyPassword(string password, string passwordHash)
     {
-        var parts = passwordHash.Split('.');
-        if (parts.Length != 2) return false;
+        if (string.IsNullOrWhiteSpace(passwordHash)) return false;
 
-        byte[] salt = Convert.FromBase64String(parts[0]);
-        string hash = parts[1];
+        int iterations;
+        byte[] salt;
+        byte[] expectedHash;
 
-        string checkHashed = Convert.ToBase64String(KeyDerivation.Pbkdf2(
+        if (passwordHash.StartsWith("v2$", StringComparison.Ordinal))
+        {
+            var v2Parts = passwordHash.Split('$');
+            if (v2Parts.Length != 4 || !int.TryParse(v2Parts[1], out iterations) || iterations < 10_000)
+                return false;
+            salt = Convert.FromBase64String(v2Parts[2]);
+            expectedHash = Convert.FromBase64String(v2Parts[3]);
+        }
+        else
+        {
+            var parts = passwordHash.Split('.');
+            if (parts.Length != 2) return false;
+            iterations = LegacyIterations;
+            salt = Convert.FromBase64String(parts[0]);
+            expectedHash = Convert.FromBase64String(parts[1]);
+        }
+
+        byte[] checkHashed = KeyDerivation.Pbkdf2(
             password: password,
             salt: salt,
             prf: KeyDerivationPrf.HMACSHA256,
-            iterationCount: 100000,
-            numBytesRequested: 256 / 8));
+            iterationCount: iterations,
+            numBytesRequested: 256 / 8);
 
-        return CryptographicOperations.FixedTimeEquals(
-            Convert.FromBase64String(hash),
-            Convert.FromBase64String(checkHashed));
+        return CryptographicOperations.FixedTimeEquals(expectedHash, checkHashed);
     }
 }

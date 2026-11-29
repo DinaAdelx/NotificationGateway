@@ -245,7 +245,7 @@ class NotificationGatewayApp {
                 </div>
                 <small class="text-muted font-monospace">${timeStr}</small>
             </div>
-            <div class="mt-2 text-secondary small">${body}</div>
+            <div class="mt-2 text-secondary small">${this.escapeHtml(body)}</div>
             <div class="mt-2 d-flex justify-content-between align-items-center small text-muted">
                 <span>To: <span class="font-monospace">${this.escapeHtml(notif.recipientAddress || this.userId)}</span></span>
                 <button class="btn btn-sm btn-link p-0 text-decoration-none btn-mark-read">

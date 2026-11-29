@@ -45,10 +45,13 @@ public class NotificationDelivery
     }
 
     public void RecordAttempt() => AttemptCount++;
+    public void MarkDispatchQueued() { Status = DeliveryStatus.DispatchQueued; }
     public void MarkSent()          { Status = DeliveryStatus.Sent;        CompletedAt = DateTime.UtcNow; }
+    public void MarkSimulated()     { Status = DeliveryStatus.Simulated;   CompletedAt = DateTime.UtcNow; }
     public void MarkDelivered()     { Status = DeliveryStatus.Delivered;   CompletedAt = DateTime.UtcNow; }
     public void MarkFailed()        { Status = DeliveryStatus.Failed;      CompletedAt = DateTime.UtcNow; }
     public void MarkDeadLettered()  { Status = DeliveryStatus.DeadLettered;CompletedAt = DateTime.UtcNow; }
+    public void Cancel()            { Status = DeliveryStatus.Cancelled;   CompletedAt = DateTime.UtcNow; }
     public void ScheduleRetry(DateTime nextAt) { Status = DeliveryStatus.Retrying; NextAttemptAt = nextAt; }
     public void MarkProcessing()    { Status = DeliveryStatus.Processing; }
 }
