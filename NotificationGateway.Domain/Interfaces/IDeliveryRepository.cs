@@ -10,4 +10,5 @@ public interface IDeliveryRepository
     Task UpdateAsync(NotificationDelivery delivery, CancellationToken ct = default);
     Task AddAttemptAsync(DeliveryAttempt attempt, CancellationToken ct = default);
     Task<IReadOnlyList<NotificationDelivery>> GetPendingForRetryAsync(int batchSize, CancellationToken ct = default);
+    Task<bool> TryClaimForProcessingAsync(Guid tenantId, Guid deliveryId, CancellationToken ct = default);
 }

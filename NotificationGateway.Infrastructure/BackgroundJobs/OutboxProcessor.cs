@@ -153,11 +153,23 @@ public class OutboxProcessor(
                     }
                     else
                     {
-                        jobClient.Enqueue<DeliveryDispatcher>(
-                            d => d.DispatchDeliveryAsync(entry.TenantId, delivery.Id, CancellationToken.None));
+                        // F-05: Persist DispatchQueued before enqueueing; revert to Pending if enqueue fails
                         delivery.MarkDispatchQueued();
                         await deliveryRepo.UpdateAsync(delivery, ct);
                         await uow.SaveChangesAsync(ct);
+
+                        try
+                        {
+                            jobClient.Enqueue<DeliveryDispatcher>(
+                                d => d.DispatchDeliveryAsync(entry.TenantId, delivery.Id, CancellationToken.None));
+                        }
+                        catch
+                        {
+                            delivery.ResetToPending();
+                            await deliveryRepo.UpdateAsync(delivery, ct);
+                            await uow.SaveChangesAsync(ct);
+                            throw;
+                        }
                     }
 
                     anyQueued = true;
@@ -166,6 +178,13 @@ public class OutboxProcessor(
                 if (anyQueued && notification.Status == NotificationStatus.Accepted)
                 {
                     notification.MarkQueued();
+                    await notifRepo.UpdateAsync(notification, ct);
+                }
+                else if (!anyQueued && notification.Status == NotificationStatus.Accepted)
+                {
+                    // F-09: Transition to terminal Suppressed status when all channels are filtered by preferences/missing addresses
+                    logger.LogInformation("Notification {NotificationId} suppressed: all requested channels were filtered out.", notification.Id);
+                    notification.MarkSuppressed();
                     await notifRepo.UpdateAsync(notification, ct);
                 }
 
@@ -180,24 +199,48 @@ public class OutboxProcessor(
             }
         }
 
-        // F-11: Recover any orphaned Pending deliveries whose Hangfire enqueue failed after DB save
+        // F-04 / F-11: Recover any orphaned Pending or due Retrying deliveries whose Hangfire enqueue/schedule failed
         await RecoverOrphanedPendingDeliveriesAsync(ct);
     }
 
     public async Task RecoverOrphanedPendingDeliveriesAsync(CancellationToken ct = default)
     {
+        var now = DateTime.UtcNow;
+        var staleDispatchCutoff = now.AddMinutes(-2);
+        var staleProcessingCutoff = now.AddMinutes(-5);
         var orphaned = await deliveryRepo.GetPendingForRetryAsync(50, ct);
+
         foreach (var d in orphaned)
         {
-            if (d.Status != DeliveryStatus.Pending) continue;
+            var shouldRecover = d.Status == DeliveryStatus.Pending
+                || (d.Status == DeliveryStatus.Retrying && (d.NextAttemptAt == null || d.NextAttemptAt <= now))
+                || (d.Status == DeliveryStatus.DispatchQueued && (d.UpdatedAt == null || d.UpdatedAt <= staleDispatchCutoff))
+                || (d.Status == DeliveryStatus.Processing && (d.UpdatedAt == null || d.UpdatedAt <= staleProcessingCutoff));
 
-            jobClient.Enqueue<DeliveryDispatcher>(
-                x => x.DispatchDeliveryAsync(d.TenantId, d.Id, CancellationToken.None));
+            if (!shouldRecover) continue;
+
+            // F-05: Persist DispatchQueued before enqueueing; revert on failure
+            var prevStatus = d.Status;
             d.MarkDispatchQueued();
             await deliveryRepo.UpdateAsync(d, ct);
-        }
-        if (orphaned.Any(d => d.Status == DeliveryStatus.DispatchQueued))
             await uow.SaveChangesAsync(ct);
+
+            try
+            {
+                jobClient.Enqueue<DeliveryDispatcher>(
+                    x => x.DispatchDeliveryAsync(d.TenantId, d.Id, CancellationToken.None));
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to re-enqueue orphaned delivery {DeliveryId}", d.Id);
+                if (prevStatus == DeliveryStatus.Retrying)
+                    d.ScheduleRetry(d.NextAttemptAt ?? now);
+                else
+                    d.ResetToPending();
+                await deliveryRepo.UpdateAsync(d, ct);
+                await uow.SaveChangesAsync(ct);
+            }
+        }
     }
 
     private static TimeZoneInfo ResolveTimeZone(string? tzId)

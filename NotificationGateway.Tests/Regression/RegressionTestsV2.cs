@@ -240,7 +240,8 @@ public class RegressionTestsV2
         webEnvMock.Setup(e => e.EnvironmentName).Returns(Environments.Development);
 
         // Receive event for Tenant A
-        var contextA = new NotificationContext { TenantId = tenantA };
+        var appA = Guid.NewGuid();
+        var contextA = new NotificationContext { TenantId = tenantA, ApplicationId = appA };
         var controllerA = new WebhooksController(cfg, webEnvMock.Object, contextA);
         var evtA = $"evt-A-{Guid.NewGuid():N}";
         var bodyA = $"{{\"eventId\":\"{evtA}\",\"tenantId\":\"{tenantA}\"}}";
@@ -252,7 +253,8 @@ public class RegressionTestsV2
         await controllerA.ReceiveTestWebhook(sigA, tsA, evtA, "1");
 
         // Receive event for Tenant B
-        var contextB = new NotificationContext { TenantId = tenantB };
+        var appB = Guid.NewGuid();
+        var contextB = new NotificationContext { TenantId = tenantB, ApplicationId = appB };
         var controllerB = new WebhooksController(cfg, webEnvMock.Object, contextB);
         var evtB = $"evt-B-{Guid.NewGuid():N}";
         var bodyB = $"{{\"eventId\":\"{evtB}\",\"tenantId\":\"{tenantB}\"}}";
@@ -432,7 +434,7 @@ public class RegressionTestsV2
         exists.Should().BeFalse();
     }
 
-    // R-32: Exact priority rule beats wildcard priority rule
+    // R-32: Exact priority rule beats wildcard priority rule (calls actual ProviderResolver.ResolveAsync)
     [Fact]
     public async Task R32_ExactPriorityRule_BeatsWildcardPriorityRule()
     {
@@ -440,18 +442,23 @@ public class RegressionTestsV2
         var tenantId = Guid.NewGuid();
         var appId = Guid.NewGuid();
 
+        var wildcardCfg = TenantProviderConfiguration.Create(tenantId, appId, "WILDCARD_SMTP", NotificationChannel.Email, "{}", null, isPrimary: false, priority: 10);
+        var urgentCfg = TenantProviderConfiguration.Create(tenantId, appId, "URGENT_SMTP", NotificationChannel.Email, "{}", null, isPrimary: false, priority: 20);
         var wildcardRule = RoutingRule.Create(tenantId, appId, NotificationChannel.Email, "WILDCARD_SMTP", null, null, priority: null, order: 1);
         var exactRule = RoutingRule.Create(tenantId, appId, NotificationChannel.Email, "URGENT_SMTP", null, null, priority: NotificationPriority.Critical, order: 10);
 
+        db.TenantProviderConfigurations.AddRange(wildcardCfg, urgentCfg);
         db.RoutingRules.AddRange(wildcardRule, exactRule);
         await db.SaveChangesAsync();
 
-        var rules = await new RoutingRepository(db).GetActiveRulesAsync(tenantId, appId, NotificationChannel.Email, null, CancellationToken.None);
+        var resolver = new ProviderResolver(
+            Array.Empty<INotificationProvider>(),
+            new ProviderConfigurationRepository(db),
+            new RoutingRepository(db));
 
-        var selected = rules.FirstOrDefault(r => r.Priority == NotificationPriority.Critical)
-                    ?? rules.FirstOrDefault(r => r.Priority == null);
+        var resolved = await resolver.ResolveAsync(tenantId, appId, NotificationChannel.Email, null, NotificationPriority.Critical, CancellationToken.None);
 
-        selected.Should().NotBeNull();
-        selected!.PrimaryProviderCode.Should().Be("URGENT_SMTP");
+        resolved.Should().NotBeNull();
+        resolved!.ProviderCode.Should().Be("URGENT_SMTP");
     }
 }

@@ -62,6 +62,7 @@ public class Notification
     public void MarkFailed()      { Status = NotificationStatus.Failed;     CompletedAt = DateTime.UtcNow; }
     public void MarkDelivered()   { Status = NotificationStatus.Delivered;  CompletedAt = DateTime.UtcNow; }
     public void MarkDeadLettered(){ Status = NotificationStatus.DeadLettered; CompletedAt = DateTime.UtcNow; }
+    public void MarkSuppressed()  { Status = NotificationStatus.Suppressed; CompletedAt = DateTime.UtcNow; }
     public void SetLanguage(string language) { if (!string.IsNullOrWhiteSpace(language)) Language = language.Trim(); }
 
     public void Cancel()

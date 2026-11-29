@@ -69,20 +69,30 @@ public static class OutboundUrlValidator
         var bytes = ip.GetAddressBytes();
         if (ip.AddressFamily == AddressFamily.InterNetwork)
         {
-            return bytes[0] == 10                                        // 10.0.0.0/8
-                || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) // 172.16.0.0/12
-                || (bytes[0] == 192 && bytes[1] == 168)                  // 192.168.0.0/16
+            return bytes[0] == 10                                        // 10.0.0.0/8 (RFC 1918)
+                || (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127) // 100.64.0.0/10 (Carrier-grade NAT / Shared Address Space, RFC 6598)
+                || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) // 172.16.0.0/12 (RFC 1918)
+                || (bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 0)   // 192.0.0.0/24 (IETF Protocol Assignments)
+                || (bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 2)   // 192.0.2.0/24 (TEST-NET-1 Documentation)
+                || (bytes[0] == 192 && bytes[1] == 168)                  // 192.168.0.0/16 (RFC 1918)
+                || (bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19)) // 198.18.0.0/15 (Benchmarking)
+                || (bytes[0] == 198 && bytes[1] == 51 && bytes[2] == 100) // 198.51.100.0/24 (TEST-NET-2 Documentation)
+                || (bytes[0] == 203 && bytes[1] == 0 && bytes[2] == 113) // 203.0.113.0/24 (TEST-NET-3 Documentation)
                 || (bytes[0] == 169 && bytes[1] == 254)                  // 169.254.0.0/16 (link-local / cloud metadata)
-                || bytes[0] == 127                                       // 127.0.0.0/8
-                || bytes[0] == 0                                         // 0.0.0.0/8
-                || (bytes[0] >= 224);                                    // Multicast & reserved
+                || bytes[0] == 127                                       // 127.0.0.0/8 (loopback)
+                || bytes[0] == 0                                         // 0.0.0.0/8 ("This" network)
+                || (bytes[0] >= 224);                                    // 224.0.0.0/4+ (Multicast & reserved)
         }
 
         if (ip.AddressFamily == AddressFamily.InterNetworkV6)
         {
+            // ::/128 (unspecified), ::1/128 (loopback, handled above), ::ffff:0:0/96 (handled via MapToIPv4 above),
+            // 2001:db8::/32 (documentation), fe80::/10 (link-local), fc00::/7 (ULA), ff00::/8 (multicast), fec0::/10 (site-local)
+            bool isDocPrefix = bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0D && bytes[3] == 0xB8;
             return ip.IsIPv6LinkLocal
                 || ip.IsIPv6Multicast
                 || ip.IsIPv6SiteLocal
+                || isDocPrefix
                 || (bytes[0] & 0xFE) == 0xFC; // fc00::/7 Unique Local Address
         }
 

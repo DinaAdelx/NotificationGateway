@@ -7,11 +7,11 @@
   dotnet test NotificationGateway.Tests/NotificationGateway.Tests.csproj --configuration Release --no-restore --logger "console;verbosity=normal"
   ```
 - **Latest Observed Result (2026-11-29)**:
-  - **Total**: 53
-  - **Passed**: 53
+  - **Total**: 95
+  - **Passed**: 95
   - **Failed**: 0
   - **Skipped**: 0
-  - **Duration**: 4.38s
+  - **Duration**: ~3s
 
 ---
 

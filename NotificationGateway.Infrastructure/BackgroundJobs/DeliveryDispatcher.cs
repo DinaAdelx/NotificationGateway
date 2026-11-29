@@ -30,8 +30,20 @@ public class DeliveryDispatcher(
             return;
         }
 
-        if (delivery.Status == DeliveryStatus.Cancelled)
+        if (delivery.Status is DeliveryStatus.Cancelled or DeliveryStatus.Sent or DeliveryStatus.Delivered
+            or DeliveryStatus.Simulated or DeliveryStatus.Failed or DeliveryStatus.DeadLettered or DeliveryStatus.Processing)
             return;
+
+        // F-05: Atomically claim this delivery so concurrent duplicate jobs cannot execute twice
+        var claimed = await deliveryRepo.TryClaimForProcessingAsync(tenantId, deliveryId, ct);
+        if (!claimed)
+        {
+            logger.LogInformation("Delivery {DeliveryId} already claimed or in non-claimable state; skipping duplicate execution.", deliveryId);
+            return;
+        }
+
+        // Reload delivery state if needed after claim
+        delivery = await deliveryRepo.GetByIdAsync(tenantId, deliveryId, ct) ?? delivery;
 
         var notification = await notificationRepo.GetByIdAsync(tenantId, delivery.NotificationId, ct);
         if (notification is null) return;

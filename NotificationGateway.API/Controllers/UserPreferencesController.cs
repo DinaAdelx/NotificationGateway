@@ -13,7 +13,8 @@ namespace NotificationGateway.API.Controllers;
 public class UserPreferencesController(
     NotificationContext context,
     IUserPreferenceRepository repo,
-    IUnitOfWork uow) : ControllerBase
+    IUnitOfWork uow,
+    IUserRepository? userRepo = null) : ControllerBase
 {
     public record UpsertPreferenceRequest(
         string ExternalUserId,
@@ -25,7 +26,7 @@ public class UserPreferencesController(
         TimeOnly? QuietHoursEnd = null,
         string? QuietHoursTimezone = "UTC");
 
-    private bool CanAccessExternalUser(string externalUserId)
+    private async Task<bool> CanAccessExternalUserAsync(string externalUserId, CancellationToken ct)
     {
         if (context.IsSystemAdministrator)
             return true;
@@ -33,15 +34,34 @@ public class UserPreferencesController(
         if (context.IsApiKeyAuthenticated)
             return context.Permissions.Contains("preferences:manage");
 
-        // Customer JWT: only allow accessing their own trusted identity
-        return string.Equals(externalUserId, context.ClientId, StringComparison.OrdinalIgnoreCase)
-            || (!string.IsNullOrWhiteSpace(context.UserEmail) && string.Equals(externalUserId, context.UserEmail, StringComparison.OrdinalIgnoreCase));
+        // Customer JWT: allow accessing their own internal ID, email, or registered ExternalUserId mapping
+        if (string.Equals(externalUserId, context.ClientId, StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrWhiteSpace(context.UserEmail) && string.Equals(externalUserId, context.UserEmail, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (userRepo is not null && Guid.TryParse(context.ClientId, out var userId))
+        {
+            var user = await userRepo.GetByIdAsync(context.TenantId, userId, ct);
+            if (user is not null)
+            {
+                if (!string.IsNullOrWhiteSpace(user.ExternalUserId)
+                    && string.Equals(externalUserId, user.ExternalUserId, StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                if (string.Equals(externalUserId, user.Email, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     [HttpGet("{externalUserId}")]
     public async Task<IActionResult> Get(string externalUserId, CancellationToken ct)
     {
-        if (!CanAccessExternalUser(externalUserId))
+        if (!await CanAccessExternalUserAsync(externalUserId, ct))
             return Forbid();
 
         var pref = await repo.GetByExternalUserIdAsync(context.TenantId, context.ApplicationId, externalUserId, ct);
@@ -55,7 +75,7 @@ public class UserPreferencesController(
         if (string.IsNullOrWhiteSpace(request.ExternalUserId) || request.ExternalUserId.Length > 200)
             return BadRequest(new { message = "ExternalUserId is required and must be <= 200 characters." });
 
-        if (!CanAccessExternalUser(request.ExternalUserId))
+        if (!await CanAccessExternalUserAsync(request.ExternalUserId, ct))
             return Forbid();
 
         if (!string.IsNullOrWhiteSpace(request.QuietHoursTimezone))

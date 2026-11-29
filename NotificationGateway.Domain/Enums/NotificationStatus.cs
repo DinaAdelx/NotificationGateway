@@ -10,6 +10,7 @@ public enum NotificationStatus
     Failed,
     Retrying,
     Cancelled,
+    Suppressed,
     Unknown,
     DeadLettered
 }

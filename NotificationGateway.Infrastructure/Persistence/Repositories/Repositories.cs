@@ -142,13 +142,81 @@ public class DeliveryRepository(NotificationGatewayDbContext db) : IDeliveryRepo
     public async Task AddAttemptAsync(DeliveryAttempt attempt, CancellationToken ct) =>
         await db.DeliveryAttempts.AddAsync(attempt, ct);
 
-    public async Task<IReadOnlyList<NotificationDelivery>> GetPendingForRetryAsync(int batchSize, CancellationToken ct) =>
-        await db.NotificationDeliveries
-            .Where(d => (d.Status == Domain.Enums.DeliveryStatus.Pending || d.Status == Domain.Enums.DeliveryStatus.Retrying)
-                && (d.NextAttemptAt == null || d.NextAttemptAt <= DateTime.UtcNow))
+    private static readonly TimeSpan StaleDispatchQueuedAge = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan StaleProcessingLease = TimeSpan.FromMinutes(5);
+
+    public async Task<IReadOnlyList<NotificationDelivery>> GetPendingForRetryAsync(int batchSize, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var staleDispatchCutoff = now - StaleDispatchQueuedAge;
+        var staleProcessingCutoff = now - StaleProcessingLease;
+
+        return await db.NotificationDeliveries
+            .Where(d => d.Status == Domain.Enums.DeliveryStatus.Pending
+                || (d.Status == Domain.Enums.DeliveryStatus.Retrying && (d.NextAttemptAt == null || d.NextAttemptAt <= now))
+                || (d.Status == Domain.Enums.DeliveryStatus.DispatchQueued && (d.UpdatedAt == null || d.UpdatedAt <= staleDispatchCutoff))
+                || (d.Status == Domain.Enums.DeliveryStatus.Processing && (d.UpdatedAt == null || d.UpdatedAt <= staleProcessingCutoff)))
             .OrderBy(d => d.CreatedAt)
             .Take(batchSize)
             .ToListAsync(ct);
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, SemaphoreSlim> _inMemoryClaimGates = new();
+
+    public async Task<bool> TryClaimForProcessingAsync(Guid tenantId, Guid deliveryId, CancellationToken ct)
+    {
+        var now = DateTime.UtcNow;
+        var staleProcessingCutoff = now - StaleProcessingLease;
+
+        if (db.Database.IsRelational())
+        {
+            var rows = await db.NotificationDeliveries
+                .Where(d => d.TenantId == tenantId
+                    && d.Id == deliveryId
+                    && (d.Status == Domain.Enums.DeliveryStatus.Pending
+                        || d.Status == Domain.Enums.DeliveryStatus.DispatchQueued
+                        || d.Status == Domain.Enums.DeliveryStatus.Retrying
+                        || (d.Status == Domain.Enums.DeliveryStatus.Processing && (d.UpdatedAt == null || d.UpdatedAt <= staleProcessingCutoff))))
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(d => d.Status, Domain.Enums.DeliveryStatus.Processing)
+                    .SetProperty(d => d.UpdatedAt, now), ct);
+
+            if (rows == 0) return false;
+
+            var tracked = db.ChangeTracker.Entries<NotificationDelivery>()
+                .FirstOrDefault(e => e.Entity.Id == deliveryId);
+            if (tracked is not null)
+                await tracked.ReloadAsync(ct);
+
+            return true;
+        }
+
+        // Non-relational (InMemory provider used in tests): serialize claim per deliveryId
+        var gate = _inMemoryClaimGates.GetOrAdd(deliveryId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            var delivery = await db.NotificationDeliveries
+                .FirstOrDefaultAsync(d => d.TenantId == tenantId && d.Id == deliveryId, ct);
+            if (delivery is null) return false;
+
+            var isClaimable = delivery.Status is Domain.Enums.DeliveryStatus.Pending
+                or Domain.Enums.DeliveryStatus.DispatchQueued
+                or Domain.Enums.DeliveryStatus.Retrying
+                || (delivery.Status == Domain.Enums.DeliveryStatus.Processing
+                    && (delivery.UpdatedAt is null || delivery.UpdatedAt <= staleProcessingCutoff));
+
+            if (!isClaimable) return false;
+
+            delivery.MarkProcessing();
+            await db.SaveChangesAsync(ct);
+            return true;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
 }
 
 public class ProviderConfigurationRepository(NotificationGatewayDbContext db) : IProviderConfigurationRepository

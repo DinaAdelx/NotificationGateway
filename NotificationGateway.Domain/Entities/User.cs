@@ -9,6 +9,7 @@ public class User
     public string PasswordHash { get; private set; } = string.Empty;
     public string FullName { get; private set; } = string.Empty;
     public string Role { get; private set; } = "Customer"; // Admin, Customer
+    public string? ExternalUserId { get; private set; }
     public bool IsActive { get; private set; }
     public DateTime CreatedAt { get; private set; }
     public DateTime? UpdatedAt { get; private set; }
@@ -61,6 +62,12 @@ public class User
     public void Activate()
     {
         IsActive = true;
+        UpdatedAt = DateTime.UtcNow;
+    }
+
+    public void SetExternalUserId(string? externalUserId)
+    {
+        ExternalUserId = string.IsNullOrWhiteSpace(externalUserId) ? null : externalUserId.Trim();
         UpdatedAt = DateTime.UtcNow;
     }
 }

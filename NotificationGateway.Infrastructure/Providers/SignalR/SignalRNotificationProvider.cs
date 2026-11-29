@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.SignalR;
 using NotificationGateway.Application.Abstractions;
 using NotificationGateway.Domain.Entities;
 using NotificationGateway.Domain.Enums;
+using NotificationGateway.Domain.Interfaces;
 
 namespace NotificationGateway.Infrastructure.Providers.SignalR;
 
@@ -37,7 +38,9 @@ public class NotificationHub : Hub
     }
 }
 
-public class SignalRNotificationProvider(IHubContext<NotificationHub> hubContext) : INotificationProvider
+public class SignalRNotificationProvider(
+    IHubContext<NotificationHub> hubContext,
+    IUserRepository? userRepo = null) : INotificationProvider
 {
     public string ProviderCode => "SIGNALR";
     public NotificationChannel Channel => NotificationChannel.SignalR;
@@ -71,9 +74,21 @@ public class SignalRNotificationProvider(IHubContext<NotificationHub> hubContext
             // Deliver ONLY to the tenant-scoped user group (never global Clients.All).
             // When UserId is present (JWT-submitted notification), target the authenticated UserId
             // so a caller cannot spoof RecipientAddress to target another user's group (F-10).
-            var targetIdentity = notification.UserId.HasValue
-                ? notification.UserId.Value.ToString()
-                : notification.RecipientAddress;
+            // Otherwise resolve external recipient ID / email to the internal User.Id used by NotificationHub.
+            string targetIdentity;
+            if (notification.UserId.HasValue)
+            {
+                targetIdentity = notification.UserId.Value.ToString();
+            }
+            else if (userRepo is not null && !string.IsNullOrWhiteSpace(notification.RecipientAddress))
+            {
+                var resolvedUser = await userRepo.ResolveByIdentifierAsync(notification.TenantId, notification.RecipientAddress, cancellationToken);
+                targetIdentity = resolvedUser is not null ? resolvedUser.Id.ToString() : notification.RecipientAddress;
+            }
+            else
+            {
+                targetIdentity = notification.RecipientAddress;
+            }
             var group = $"{notification.TenantId}:{targetIdentity}";
             await hubContext.Clients.Group(group).SendAsync("OnNotificationReceived", eventPayload, cancellationToken);
             await hubContext.Clients.Group(group).SendAsync("ReceiveNotification", eventPayload, cancellationToken);

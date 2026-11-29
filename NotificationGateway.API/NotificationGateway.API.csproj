@@ -26,4 +26,8 @@
     <ProjectReference Include="..\NotificationGateway.Infrastructure\NotificationGateway.Infrastructure.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="NotificationGateway.Tests" />
+  </ItemGroup>
+
 </Project>

@@ -1,8 +1,10 @@
 using System.Security.Claims;
+using System.Threading.RateLimiting;
 using Hangfire;
 using Hangfire.MemoryStorage;
 using Hangfire.SqlServer;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
@@ -38,30 +40,87 @@ builder.Services.AddControllers()
         options.JsonSerializerOptions.DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull;
         options.JsonSerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter());
     });
-// Rate limiting for auth endpoints (F-35)
+// F-11: Partitioned rate limiting per client IP for auth & webhook endpoints
 builder.Services.AddRateLimiter(options =>
 {
-    options.AddFixedWindowLimiter("auth", opt =>
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("auth", context =>
     {
-        opt.PermitLimit = 30;
-        opt.Window = TimeSpan.FromMinutes(1);
-        opt.QueueLimit = 0;
+        var ip = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: $"auth:{ip}",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 30,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            });
+    });
+    options.AddPolicy("webhook", context =>
+    {
+        var ip = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: $"webhook:{ip}",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 120,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            });
     });
 });
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+});
+builder.Services.AddDistributedMemoryCache();
 builder.Services.AddSignalR();
 
-// JWT Authentication (fail fast in Production if secret is missing or weak)
-var jwtSecret = builder.Configuration["Jwt:SecretKey"];
-if (string.IsNullOrWhiteSpace(jwtSecret) || jwtSecret.Length < 32)
+// ─────────────────────────────────────────────────────────────────────────────
+// F-01: JWT signing key — environment-variable-first, fail-fast in Production.
+// Known repository development values are explicitly rejected in non-Dev.
+// ─────────────────────────────────────────────────────────────────────────────
+// Well-known insecure repository keys that must NEVER reach Production.
+var _knownInsecureJwtKeys = new HashSet<string>(StringComparer.Ordinal)
 {
-    if (!builder.Environment.IsDevelopment())
-        throw new InvalidOperationException("Jwt:SecretKey must be configured with at least 32 characters in non-Development environments.");
+    "DevOnly_ReplaceInProd_9f3c2a8b7d4e1f6a0c5b8e3d2a7f9c1e4b6d8a0f"
+};
 
-    // Ephemeral random key if unconfigured in local dev/test
-    jwtSecret = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
-}
+// Environment variable overrides all file-based config (highest-priority secrets store)
+var jwtSecret =
+    (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("NOTIFICATION_GW_JWT_SECRET"))
+        ? Environment.GetEnvironmentVariable("NOTIFICATION_GW_JWT_SECRET")
+        : null)
+    ?? builder.Configuration["Jwt:SecretKey"];
+
 var jwtIssuer = builder.Configuration["Jwt:Issuer"] ?? "NotificationGateway";
 var jwtAudience = builder.Configuration["Jwt:Audience"] ?? "NotificationGatewayClients";
+
+if (builder.Environment.IsDevelopment())
+{
+    // Dev: use configured key or fall back to a per-process ephemeral random key.
+    // Ephemeral key means every restart invalidates active sessions — acceptable in Development.
+    if (string.IsNullOrWhiteSpace(jwtSecret) || jwtSecret.Length < 32)
+        jwtSecret = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+}
+else
+{
+    // Non-Dev: fail fast — missing, too short, or committed repository key is fatal.
+    if (string.IsNullOrWhiteSpace(jwtSecret))
+        throw new InvalidOperationException(
+            "FATAL: Jwt:SecretKey (or env NOTIFICATION_GW_JWT_SECRET) is not configured. " +
+            "Set a cryptographically random value of at least 256 bits (32 characters) before deploying.");
+
+    if (jwtSecret.Length < 32)
+        throw new InvalidOperationException(
+            "FATAL: Jwt:SecretKey must be at least 32 characters (256 bits). The current value is too short.");
+
+    if (_knownInsecureJwtKeys.Contains(jwtSecret))
+        throw new InvalidOperationException(
+            "FATAL: The configured Jwt:SecretKey matches a known repository development value and " +
+            "must not be used in Production. Generate a new cryptographically random key and supply " +
+            "it via the NOTIFICATION_GW_JWT_SECRET environment variable or a managed secrets store.");
+}
 
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
@@ -168,15 +227,36 @@ builder.Services.AddSwaggerGen(c =>
     });
 });
 
-// Database Context (SQL Server) with robust empty/whitespace check (F-32)
+// ─────────────────────────────────────────────────────────────────────────────
+// F-02: SQL connection string — fail fast in Production before service registration
+// ─────────────────────────────────────────────────────────────────────────────
+const string PlaceholderMarker = "YOUR_SQL_USERNAME";
+
 var connString = new[]
 {
     builder.Configuration.GetConnectionString("DefaultConnection"),
     builder.Configuration.GetConnectionString("NotificationGatewayDb"),
     builder.Configuration["ConnectionStrings:DefaultConnection"],
     builder.Configuration["ConnectionStrings:NotificationGatewayDb"]
-}.FirstOrDefault(s => !string.IsNullOrWhiteSpace(s))
-?? "Server=localhost;Database=NotificationGatewayDb;User Id=YOUR_SQL_USERNAME;Password=YOUR_SQL_PASSWORD;TrustServerCertificate=True;MultipleActiveResultSets=true";
+}.FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+
+// Determine whether the string is a usable real connection string or a placeholder
+bool isPlaceholderConfigured = string.IsNullOrWhiteSpace(connString)
+    || connString.Contains(PlaceholderMarker, StringComparison.OrdinalIgnoreCase);
+
+// In non-Development environments, a real SQL connection string is mandatory.
+// Memory storage and placeholder credentials are rejected at startup — not silently at runtime.
+if (!builder.Environment.IsDevelopment())
+{
+    if (isPlaceholderConfigured)
+        throw new InvalidOperationException(
+            "FATAL: A real SQL Server connection string is required in non-Development environments. " +
+            "Set ConnectionStrings:DefaultConnection (or ConnectionStrings:NotificationGatewayDb) " +
+            "via environment variable, app service config, or a secrets store before deploying.");
+}
+
+// Use placeholder string only as a Dev fallback so the app can start for in-memory testing
+connString ??= "Server=localhost;Database=NotificationGatewayDb;User Id=YOUR_SQL_USERNAME;Password=YOUR_SQL_PASSWORD;TrustServerCertificate=True;MultipleActiveResultSets=true";
 
 builder.Services.AddDbContext<NotificationGatewayDbContext>(opts =>
 {
@@ -209,15 +289,60 @@ builder.Services.AddScoped<ITemplateRenderer, HandlebarsTemplateRenderer>();
 builder.Services.AddScoped<IPasswordHasher, Pbkdf2PasswordHasher>();
 builder.Services.AddScoped<IJwtTokenService>(sp =>
     new JwtTokenService(sp.GetRequiredService<IConfiguration>(), jwtSecret));
-var encryptionKey = builder.Configuration["Security:EncryptionKey"];
-if (string.IsNullOrWhiteSpace(encryptionKey) || Convert.FromBase64String(encryptionKey).All(b => b == 0))
-{
-    if (!builder.Environment.IsDevelopment())
-        throw new InvalidOperationException("Security:EncryptionKey must be a non-zero 32-byte Base64 key in non-Development environments.");
+// ─────────────────────────────────────────────────────────────────────────────
+// F-01: AES-256-GCM encryption key — environment-variable-first, fail-fast in Production.
+// Known repository development values are explicitly rejected in non-Dev.
+// ─────────────────────────────────────────────────────────────────────────────
+const string KnownInsecureAesKey = "k9vP3xR7mQ2wZ8nL4tY6bF1hJ5cD0sA9eG3uK7vM2pX=";
 
-    encryptionKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+// Environment variable overrides all file-based config
+var encryptionKey =
+    (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("NOTIFICATION_GW_AES_KEY"))
+        ? Environment.GetEnvironmentVariable("NOTIFICATION_GW_AES_KEY")
+        : null)
+    ?? builder.Configuration["Security:EncryptionKey"];
+
+if (builder.Environment.IsDevelopment())
+{
+    // Dev: use configured key or fall back to a per-process ephemeral random key.
+    // Note: ephemeral key means provider credentials saved this run cannot be re-read after restart.
+    byte[]? keyBytes = null;
+    bool validBase64 = !string.IsNullOrWhiteSpace(encryptionKey);
+    if (validBase64)
+    {
+        try { keyBytes = Convert.FromBase64String(encryptionKey!); } catch { validBase64 = false; }
+    }
+    if (!validBase64 || keyBytes == null || keyBytes.Length != 32 || keyBytes.All(b => b == 0))
+        encryptionKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
 }
-builder.Services.AddSingleton<ICredentialEncryptor>(new AesCredentialEncryptor(encryptionKey));
+else
+{
+    // Non-Dev: fail fast — missing, all-zero, wrong length, or committed repository key is fatal.
+    if (string.IsNullOrWhiteSpace(encryptionKey))
+        throw new InvalidOperationException(
+            "FATAL: Security:EncryptionKey (or env NOTIFICATION_GW_AES_KEY) is not configured. " +
+            "Set a cryptographically random 32-byte Base64 key before deploying.");
+
+    byte[] keyBytes;
+    try { keyBytes = Convert.FromBase64String(encryptionKey); }
+    catch { throw new InvalidOperationException("FATAL: Security:EncryptionKey is not valid Base64."); }
+
+    if (keyBytes.Length != 32)
+        throw new InvalidOperationException(
+            $"FATAL: Security:EncryptionKey must decode to exactly 32 bytes (AES-256). Got {keyBytes.Length} bytes.");
+
+    if (keyBytes.All(b => b == 0))
+        throw new InvalidOperationException(
+            "FATAL: Security:EncryptionKey decodes to all-zero bytes and is not a valid key.");
+
+    if (string.Equals(encryptionKey.Trim(), KnownInsecureAesKey.Trim(), StringComparison.Ordinal))
+        throw new InvalidOperationException(
+            "FATAL: Security:EncryptionKey matches a known repository development value and " +
+            "must not be used in Production. Generate a new cryptographically random 32-byte key " +
+            "and supply it via the NOTIFICATION_GW_AES_KEY environment variable or a managed secrets store. " +
+            "Note: existing provider credentials encrypted with the old key must be re-entered after key rotation.");
+}
+builder.Services.AddSingleton<ICredentialEncryptor>(new AesCredentialEncryptor(encryptionKey!));
 
 // HTTP Client for providers & webhooks (with SSRF-safe SocketsHttpHandler: no auto-redirect + DNS IP pinning)
 builder.Services.AddHttpClient();
@@ -290,9 +415,29 @@ builder.Services.AddScoped<IProviderResolver>(sp => sp.GetRequiredService<Provid
 // MediatR
 builder.Services.AddMediatR(cfg => cfg.RegisterServicesFromAssembly(typeof(SubmitNotificationCommand).Assembly));
 
-// Background processing with Hangfire (SQL Server or Memory fallback if credentials not yet configured)
+// ─────────────────────────────────────────────────────────────────────────────
+// F-02: Hangfire storage — explicit, fail-fast rules per environment.
+// Memory storage is ONLY allowed in Development. Any non-Dev environment with
+// no real SQL connection string, placeholder credentials, or UseMemoryStorage=true
+// is rejected at startup — not silently at runtime.
+// ─────────────────────────────────────────────────────────────────────────────
 var useMemory = builder.Configuration.GetValue<bool>("Hangfire:UseMemoryStorage");
-bool isPlaceholderConfigured = connString.Contains("YOUR_SQL_USERNAME");
+
+if (!builder.Environment.IsDevelopment())
+{
+    // Memory storage explicitly requested in non-Dev → fatal
+    if (useMemory)
+        throw new InvalidOperationException(
+            "FATAL: Hangfire:UseMemoryStorage=true is not allowed in non-Development environments. " +
+            "Background jobs would be lost on every restart. Configure a real SQL Server connection string.");
+
+    // Placeholder / missing connection string was already caught above, but guard again here
+    // so the error message is specific to Hangfire if reached independently.
+    if (isPlaceholderConfigured)
+        throw new InvalidOperationException(
+            "FATAL: Hangfire requires a real SQL Server connection string in non-Development environments. " +
+            "Volatile in-memory job storage is not permitted in Production.");
+}
 
 builder.Services.AddHangfire(cfg =>
 {
@@ -300,15 +445,14 @@ builder.Services.AddHangfire(cfg =>
        .UseSimpleAssemblyNameTypeSerializer()
        .UseRecommendedSerializerSettings();
 
-    if (useMemory || isPlaceholderConfigured)
+    if (builder.Environment.IsDevelopment() && (useMemory || isPlaceholderConfigured))
     {
-        if (!builder.Environment.IsDevelopment() && !useMemory && !isPlaceholderConfigured)
-            throw new InvalidOperationException("Hangfire SQL storage must be configured in Production; silent in-memory fallback is forbidden.");
-
+        // Development-only: allow memory storage when no real DB is configured yet
         cfg.UseMemoryStorage();
     }
     else
     {
+        // Production / Staging: SQL Server storage, fail fast on any exception
         try
         {
             cfg.UseSqlServerStorage(connString, new SqlServerStorageOptions
@@ -323,8 +467,11 @@ builder.Services.AddHangfire(cfg =>
         catch (Exception ex)
         {
             if (!builder.Environment.IsDevelopment())
-                throw new InvalidOperationException("Failed to initialize Hangfire SQL Server storage in Production.", ex);
+                throw new InvalidOperationException(
+                    "FATAL: Failed to initialize Hangfire SQL Server storage. " +
+                    "Ensure the connection string is reachable and the Hangfire schema tables exist.", ex);
 
+            // Dev fallback if SQL is momentarily unavailable
             cfg.UseMemoryStorage();
         }
     }
@@ -347,127 +494,139 @@ using (var scope = app.Services.CreateScope())
             db.Database.Migrate();
             app.Logger.LogInformation("SQL Server database and all entity tables migrated/created successfully.");
 
-            // Ensure per-user UserId & Language columns exist
+            // Ensure per-user UserId, Language & ExternalUserId columns exist
             db.Database.ExecuteSqlRaw(@"
                 IF COL_LENGTH('TenantProviderConfigurations', 'UserId') IS NULL
                     ALTER TABLE TenantProviderConfigurations ADD UserId UNIQUEIDENTIFIER NULL;
                 IF COL_LENGTH('Notifications', 'UserId') IS NULL
                     ALTER TABLE Notifications ADD UserId UNIQUEIDENTIFIER NULL;
                 IF COL_LENGTH('Notifications', 'Language') IS NULL
-                    ALTER TABLE Notifications ADD Language NVARCHAR(16) NOT NULL DEFAULT 'en';");
+                    ALTER TABLE Notifications ADD Language NVARCHAR(16) NOT NULL DEFAULT 'en';
+                IF COL_LENGTH('Users', 'ExternalUserId') IS NULL
+                    ALTER TABLE Users ADD ExternalUserId NVARCHAR(200) NULL;
+                IF COL_LENGTH('NotificationDeliveries', 'UpdatedAt') IS NULL
+                    ALTER TABLE NotificationDeliveries ADD UpdatedAt DATETIME2 NULL;");
 
-            // Seed default test tenant and application client if they don't exist
-            var defaultTenantId = Guid.Parse("11111111-1111-1111-1111-111111111111");
-            var defaultAppId = Guid.Parse("22222222-2222-2222-2222-222222222222");
+            // F-08: Demo tenant, application, templates, and dev admin are seeded ONLY in Development
+            // or when explicitly enabled via Seeding:EnableDemoData=true.
+            var enableDemoSeeding = app.Environment.IsDevelopment()
+                || builder.Configuration.GetValue<bool>("Seeding:EnableDemoData");
 
-            if (!db.Tenants.Any(t => t.Id == defaultTenantId))
+            if (enableDemoSeeding)
             {
-                var defaultTenant = NotificationGateway.Domain.Entities.Tenant.Create("Default Tenant", "default-tenant");
-                typeof(NotificationGateway.Domain.Entities.Tenant).GetProperty("Id")!.SetValue(defaultTenant, defaultTenantId);
-                db.Tenants.Add(defaultTenant);
+                // Seed default test tenant and application client if they don't exist
+                var defaultTenantId = Guid.Parse("11111111-1111-1111-1111-111111111111");
+                var defaultAppId = Guid.Parse("22222222-2222-2222-2222-222222222222");
 
-                var defaultApp = NotificationGateway.Domain.Entities.ApplicationClient.Create(
-                    defaultTenantId,
-                    "Default Client App",
-                    "order-service",
-                    "hashed-api-key-sample",
-                    "prefix");
-                typeof(NotificationGateway.Domain.Entities.ApplicationClient).GetProperty("Id")!.SetValue(defaultApp, defaultAppId);
-                db.ApplicationClients.Add(defaultApp);
-
-                db.SaveChanges();
-                app.Logger.LogInformation("Default Tenant ({TenantId}) and ApplicationClient ({AppId}) seeded successfully.", defaultTenantId, defaultAppId);
-            }
-
-            // Do NOT delete tenant-wide provider configurations on startup (F-01 fix).
-
-            // Seed initial Administrator account if no admin exists (F-22)
-            var bootstrapAdminEmail = builder.Configuration["Admin:BootstrapEmail"] ?? (app.Environment.IsDevelopment() ? "admin@gateway.local" : null);
-            var bootstrapAdminPassword = builder.Configuration["Admin:BootstrapPassword"] ?? (app.Environment.IsDevelopment() ? "Admin@Dev2026!" : null);
-            if (!string.IsNullOrWhiteSpace(bootstrapAdminEmail) && !string.IsNullOrWhiteSpace(bootstrapAdminPassword) && !db.Users.Any(u => u.Role == "Admin"))
-            {
-                var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher>();
-                var adminUser = NotificationGateway.Domain.Entities.User.Create(
-                    defaultTenantId, defaultAppId, bootstrapAdminEmail, hasher.HashPassword(bootstrapAdminPassword), "System Administrator", "Admin");
-                db.Users.Add(adminUser);
-                db.SaveChanges();
-                app.Logger.LogInformation("Bootstrap Administrator account ({Email}) seeded successfully.", bootstrapAdminEmail);
-            }
-
-            // Seed default NotificationType "ORDER_SHIPPED" and channel-specific active templates
-            var defaultNotifType = db.NotificationTypeDefinitions.FirstOrDefault(t => t.TenantId == defaultTenantId && t.Code == "ORDER_SHIPPED");
-            if (defaultNotifType == null)
-            {
-                defaultNotifType = NotificationGateway.Domain.Entities.NotificationTypeDefinition.Create(
-                    defaultTenantId, defaultAppId, "ORDER_SHIPPED", "Order Shipped Notification",
-                    "{\"type\":\"object\",\"properties\":{\"customerName\":{\"type\":\"string\"},\"orderId\":{\"type\":\"string\"},\"carrier\":{\"type\":\"string\"},\"trackingUrl\":{\"type\":\"string\"}},\"required\":[\"customerName\",\"orderId\"]}",
-                    new[] {
-                        NotificationGateway.Domain.Enums.NotificationChannel.Email,
-                        NotificationGateway.Domain.Enums.NotificationChannel.Sms,
-                        NotificationGateway.Domain.Enums.NotificationChannel.WhatsApp,
-                        NotificationGateway.Domain.Enums.NotificationChannel.SignalR,
-                        NotificationGateway.Domain.Enums.NotificationChannel.Webhook
-                    });
-                db.NotificationTypeDefinitions.Add(defaultNotifType);
-                db.SaveChanges();
-                app.Logger.LogInformation("Default ORDER_SHIPPED NotificationType seeded successfully.");
-            }
-
-            // Ensure each channel has its own tailored active template for ORDER_SHIPPED
-            var vars = new[] { "customerName", "orderId", "carrier", "trackingUrl" };
-            var channelTemplates = new (NotificationGateway.Domain.Enums.NotificationChannel Channel, string ContentJson, string? Subject)[]
-            {
-                (
-                    NotificationGateway.Domain.Enums.NotificationChannel.Email,
-                    "{\"content\":\"<h1>Order Shipped</h1><p>Hi {{customerName}},</p><p>Your order <strong>{{orderId}}</strong> has been dispatched via {{carrier}}.</p><p><a href=\\\"{{trackingUrl}}\\\">Track Package</a></p>\"}",
-                    "Great news, {{customerName}}! Your order {{orderId}} is on the way"
-                ),
-                (
-                    NotificationGateway.Domain.Enums.NotificationChannel.Sms,
-                    "{\"message\":\"Hi {{customerName}}, your order {{orderId}} shipped via {{carrier}}. Track: {{trackingUrl}}\"}",
-                    null
-                ),
-                (
-                    NotificationGateway.Domain.Enums.NotificationChannel.WhatsApp,
-                    "{\"message\":\"*Order Shipped!* 🚚\\nHi {{customerName}},\\nYour order *{{orderId}}* has been dispatched via {{carrier}}.\\nTrack your package: {{trackingUrl}}\"}",
-                    null
-                ),
-                (
-                    NotificationGateway.Domain.Enums.NotificationChannel.SignalR,
-                    "{\"message\":\"Order {{orderId}} for {{customerName}} has been dispatched via {{carrier}}.\"}",
-                    "Order {{orderId}} Shipped"
-                ),
-                (
-                    NotificationGateway.Domain.Enums.NotificationChannel.Webhook,
-                    "{\"event\":\"ORDER_SHIPPED\",\"orderId\":\"{{orderId}}\",\"customerName\":\"{{customerName}}\",\"carrier\":\"{{carrier}}\",\"trackingUrl\":\"{{trackingUrl}}\" }",
-                    "ORDER_SHIPPED"
-                )
-            };
-
-            var existingChannels = db.NotificationTemplates
-                .Where(t => t.TenantId == defaultTenantId
-                         && t.NotificationTypeDefinitionId == defaultNotifType.Id
-                         && t.Status == NotificationGateway.Domain.Enums.TemplateStatus.Active)
-                .Select(t => t.Channel)
-                .ToHashSet();
-
-            var seededAnyTemplate = false;
-            foreach (var (channel, contentJson, subject) in channelTemplates)
-            {
-                if (!existingChannels.Contains(channel))
+                if (!db.Tenants.Any(t => t.Id == defaultTenantId))
                 {
-                    var tpl = NotificationGateway.Domain.Entities.NotificationTemplate.Create(
-                        defaultTenantId, defaultAppId, defaultNotifType.Id, channel, "en", contentJson, subject, vars);
-                    tpl.Publish();
-                    db.NotificationTemplates.Add(tpl);
-                    seededAnyTemplate = true;
-                }
-            }
+                    var defaultTenant = NotificationGateway.Domain.Entities.Tenant.Create("Default Tenant", "default-tenant");
+                    typeof(NotificationGateway.Domain.Entities.Tenant).GetProperty("Id")!.SetValue(defaultTenant, defaultTenantId);
+                    db.Tenants.Add(defaultTenant);
 
-            if (seededAnyTemplate)
-            {
-                db.SaveChanges();
-                app.Logger.LogInformation("Channel-specific ORDER_SHIPPED templates seeded successfully.");
+                    var defaultApp = NotificationGateway.Domain.Entities.ApplicationClient.Create(
+                        defaultTenantId,
+                        "Default Client App",
+                        "order-service",
+                        "hashed-api-key-sample",
+                        "prefix");
+                    typeof(NotificationGateway.Domain.Entities.ApplicationClient).GetProperty("Id")!.SetValue(defaultApp, defaultAppId);
+                    db.ApplicationClients.Add(defaultApp);
+
+                    db.SaveChanges();
+                    app.Logger.LogInformation("Default Tenant ({TenantId}) and ApplicationClient ({AppId}) seeded successfully.", defaultTenantId, defaultAppId);
+                }
+
+                // F-13: Tenant- and application-scoped bootstrap Admin check
+                var bootstrapAdminEmail = builder.Configuration["Admin:BootstrapEmail"] ?? (app.Environment.IsDevelopment() ? "admin@gateway.local" : null);
+                var bootstrapAdminPassword = builder.Configuration["Admin:BootstrapPassword"] ?? (app.Environment.IsDevelopment() ? "Admin@Dev2026!" : null);
+                if (!string.IsNullOrWhiteSpace(bootstrapAdminEmail)
+                    && !string.IsNullOrWhiteSpace(bootstrapAdminPassword)
+                    && !db.Users.Any(u => u.Role == "Admin" && u.TenantId == defaultTenantId && u.ApplicationId == defaultAppId))
+                {
+                    var hasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher>();
+                    var adminUser = NotificationGateway.Domain.Entities.User.Create(
+                        defaultTenantId, defaultAppId, bootstrapAdminEmail, hasher.HashPassword(bootstrapAdminPassword), "System Administrator", "Admin");
+                    db.Users.Add(adminUser);
+                    db.SaveChanges();
+                    app.Logger.LogInformation("Bootstrap Administrator account ({Email}) seeded successfully.", bootstrapAdminEmail);
+                }
+
+                // Seed default NotificationType "ORDER_SHIPPED" and channel-specific active templates
+                var defaultNotifType = db.NotificationTypeDefinitions.FirstOrDefault(t => t.TenantId == defaultTenantId && t.Code == "ORDER_SHIPPED");
+                if (defaultNotifType == null)
+                {
+                    defaultNotifType = NotificationGateway.Domain.Entities.NotificationTypeDefinition.Create(
+                        defaultTenantId, defaultAppId, "ORDER_SHIPPED", "Order Shipped Notification",
+                        "{\"type\":\"object\",\"properties\":{\"customerName\":{\"type\":\"string\"},\"orderId\":{\"type\":\"string\"},\"carrier\":{\"type\":\"string\"},\"trackingUrl\":{\"type\":\"string\"}},\"required\":[\"customerName\",\"orderId\"]}",
+                        new[] {
+                            NotificationGateway.Domain.Enums.NotificationChannel.Email,
+                            NotificationGateway.Domain.Enums.NotificationChannel.Sms,
+                            NotificationGateway.Domain.Enums.NotificationChannel.WhatsApp,
+                            NotificationGateway.Domain.Enums.NotificationChannel.SignalR,
+                            NotificationGateway.Domain.Enums.NotificationChannel.Webhook
+                        });
+                    db.NotificationTypeDefinitions.Add(defaultNotifType);
+                    db.SaveChanges();
+                    app.Logger.LogInformation("Default ORDER_SHIPPED NotificationType seeded successfully.");
+                }
+
+                // Ensure each channel has its own tailored active template for ORDER_SHIPPED
+                var vars = new[] { "customerName", "orderId", "carrier", "trackingUrl" };
+                var channelTemplates = new (NotificationGateway.Domain.Enums.NotificationChannel Channel, string ContentJson, string? Subject)[]
+                {
+                    (
+                        NotificationGateway.Domain.Enums.NotificationChannel.Email,
+                        "{\"content\":\"<h1>Order Shipped</h1><p>Hi {{customerName}},</p><p>Your order <strong>{{orderId}}</strong> has been dispatched via {{carrier}}.</p><p><a href=\\\"{{trackingUrl}}\\\">Track Package</a></p>\"}",
+                        "Great news, {{customerName}}! Your order {{orderId}} is on the way"
+                    ),
+                    (
+                        NotificationGateway.Domain.Enums.NotificationChannel.Sms,
+                        "{\"message\":\"Hi {{customerName}}, your order {{orderId}} shipped via {{carrier}}. Track: {{trackingUrl}}\"}",
+                        null
+                    ),
+                    (
+                        NotificationGateway.Domain.Enums.NotificationChannel.WhatsApp,
+                        "{\"message\":\"*Order Shipped!* 🚚\\nHi {{customerName}},\\nYour order *{{orderId}}* has been dispatched via {{carrier}}.\\nTrack your package: {{trackingUrl}}\"}",
+                        null
+                    ),
+                    (
+                        NotificationGateway.Domain.Enums.NotificationChannel.SignalR,
+                        "{\"message\":\"Order {{orderId}} for {{customerName}} has been dispatched via {{carrier}}.\"}",
+                        "Order {{orderId}} Shipped"
+                    ),
+                    (
+                        NotificationGateway.Domain.Enums.NotificationChannel.Webhook,
+                        "{\"event\":\"ORDER_SHIPPED\",\"orderId\":\"{{orderId}}\",\"customerName\":\"{{customerName}}\",\"carrier\":\"{{carrier}}\",\"trackingUrl\":\"{{trackingUrl}}\" }",
+                        "ORDER_SHIPPED"
+                    )
+                };
+
+                var existingChannels = db.NotificationTemplates
+                    .Where(t => t.TenantId == defaultTenantId
+                             && t.NotificationTypeDefinitionId == defaultNotifType.Id
+                             && t.Status == NotificationGateway.Domain.Enums.TemplateStatus.Active)
+                    .Select(t => t.Channel)
+                    .ToHashSet();
+
+                var seededAnyTemplate = false;
+                foreach (var (channel, contentJson, subject) in channelTemplates)
+                {
+                    if (!existingChannels.Contains(channel))
+                    {
+                        var tpl = NotificationGateway.Domain.Entities.NotificationTemplate.Create(
+                            defaultTenantId, defaultAppId, defaultNotifType.Id, channel, "en", contentJson, subject, vars);
+                        tpl.Publish();
+                        db.NotificationTemplates.Add(tpl);
+                        seededAnyTemplate = true;
+                    }
+                }
+
+                if (seededAnyTemplate)
+                {
+                    db.SaveChanges();
+                    app.Logger.LogInformation("Channel-specific ORDER_SHIPPED templates seeded successfully.");
+                }
             }
         }
         catch (Exception ex)
@@ -481,6 +640,14 @@ using (var scope = app.Services.CreateScope())
     {
         app.Logger.LogInformation("Database connection contains placeholder credentials. Set 'User Id' and 'Password' in appsettings.json to connect to your SQL Server.");
     }
+}
+
+// F-12: Forwarded headers + HTTPS redirection & HSTS in non-Development
+app.UseForwardedHeaders();
+if (!app.Environment.IsDevelopment())
+{
+    app.UseHsts();
+    app.UseHttpsRedirection();
 }
 
 // Serve testing UI from wwwroot (no-store so updated login gate & scripts load immediately)
