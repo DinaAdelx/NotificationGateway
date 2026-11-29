@@ -110,6 +110,7 @@ public class SubmitNotificationHandler(
             request.TenantId, notification.Id,
             "NotificationAccepted",
             JsonSerializer.Serialize(new { notification.Id, Channels = distinctChannels, request.Language, request.Recipient }));
+            
 
         await outboxRepo.AddAsync(outbox, ct);
 
